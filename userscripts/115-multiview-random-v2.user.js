@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.39
+// @version      2.0.40
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2756,7 +2756,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.39';
+  const VERSION = '2.0.40';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2836,6 +2836,25 @@
   const CELL_LOAD_STAGGER_MS = 180;
   // 被 115 限流过（911）之后把错开间隔放大：同一时刻打进去的请求越少，越不容易再次触发流控。
   // 只在本次会话内单调增长（上限 800ms），关掉播放器就回到默认值。
+  // ── 全局取流闸门 ────────────────────────────────────────────────────────────
+  // 911 的真正触发点不是"验证有没有做对"，而是"一次打进去多少个请求"：
+  // 原生播放器一次只发 1 个 m3u8 请求，12 格换批是一次 12 个（错峰 180ms 也只在 2 秒内打完）。
+  // 所以这里加一道进程级闸门：所有 m3u8 请求排队，相邻两次至少隔 PLAYLIST_GAP_MS。
+  // 代价是起播变慢（12 格约 11 秒陆续到位），换来的是根本不触发流控。
+  const PLAYLIST_GAP_MS = 900;
+  let playlistGate = Promise.resolve();
+  let playlistLastAt = 0;
+  function playlistSlot() {
+    const run = async () => {
+      const wait = playlistLastAt + PLAYLIST_GAP_MS - Date.now();
+      if (wait > 0) await sleep(wait);
+      playlistLastAt = Date.now();
+    };
+    const next = playlistGate.then(run, run);
+    playlistGate = next.catch(() => {});
+    return next;
+  }
+
   function cellLoadStagger(session, factor = 1) {
     const base = Number(session && session.loadStaggerMs) || CELL_LOAD_STAGGER_MS;
     return Math.round(base * (Number(factor) || 1));
@@ -4472,15 +4491,20 @@
       if (!dialog.session) return;
       openCaptchaOverlay(dialog.session, dialog.session.captchaPickcode || '', true);
     });
-    dialog.externalButton = addAction('↗ 新窗口验证', () => {
-      const name = dialog.callbackName || captchaCallbackName();
-      dialog.callbackName = name;
-      const win = window.open(captchaPageUrl(name), '_blank', 'width=620,height=680');
-      if (!win) {
-        setCaptchaDialogStatus(dialog, '浏览器拦截了新窗口，请允许弹窗后重试，或直接在上面完成验证。');
-        return;
-      }
-      setCaptchaDialogStatus(dialog, '已在新窗口打开验证页。在那边的「确定」提交成功后回到这里点「✅ 我已验证，继续取流」。');
+    // 「新窗口验证」在 2026-12 实测无效：新窗口打开的是 captchaapi 顶层页，
+    // 既回不了调（top 就是它自己），也不在视频播放上下文里，验证完账号照样 911。
+    // 换成"回 115 原生页验证"——就是用户平时能成功的那条路。
+    dialog.externalButton = addAction('↗ 去 115 里验证', () => {
+      const session = dialog.session;
+      closeCaptchaDialog();
+      if (!session || session.closed) return;
+      session.roundMessage = '请在 115 里点开任意视频、用原生播放器完成验证，再点右上「验证后继续取流」';
+      updateRoundControls(session);
+      try {
+        session.resumeButton?.focus?.();
+        session.resumeButton?.classList?.add('auth-resume-hint');
+        setTimeout(() => session.resumeButton?.classList?.remove('auth-resume-hint'), 8000);
+      } catch (_) { /* 忽略 */ }
     });
     dialog.confirmButton = addAction('✅ 我已验证', () => {
       const session = dialog.session;
@@ -5022,6 +5046,8 @@
     try {
       timingMark(cell, 't2');
       // 走页面通道（带 Cookie），与 115 网页自身取流一致；被 911 拦下的概率低得多。
+      await playlistSlot();   // 排队：一次只让一个 m3u8 请求出去
+      if (session.closed || cell.failed) return;   // 排队期间被关掉/换片，就别发了
       const result = await requestText('https://115.com/api/video/m3u8/' + encodeURIComponent(item.pickcode) + '.m3u8', controller.signal, 20000, '获取播放列表', true);
       if (session.closed || (!resumeProbe && session.authBlocked) || generation !== cell.generation || cell.item !== item) return;
       timingMark(cell, 't3');
@@ -10429,6 +10455,10 @@
     .layout-picker-menu[hidden]{display:none!important}
     .auth-resume{position:fixed;top:52px;right:10px;z-index:90;padding:8px 12px;border:1px solid #5c8edb;border-radius:7px;background:#18365e;color:#fff}
     .auth-resume[hidden]{display:none!important}
+    .auth-resume-hint { animation: authResumePulse 1.2s ease-in-out 4; }
+    @keyframes authResumePulse {
+      50% { box-shadow: 0 0 0 3px rgba(255, 203, 71, .55), 0 0 12px rgba(255, 203, 71, .35); }
+    }
     /* 911 人机验证透传浮层：把 115 官方验证页嵌进来，点完自动继续取流 */
     .captcha-layer{pointer-events:auto;position:fixed;inset:0;z-index:200;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(4,7,12,.8)}
     .captcha-layer[hidden]{display:none!important}
