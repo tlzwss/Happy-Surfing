@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.40
+// @version      2.0.41
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2756,7 +2756,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.40';
+  const VERSION = '2.0.41';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2841,7 +2841,7 @@
   // 原生播放器一次只发 1 个 m3u8 请求，12 格换批是一次 12 个（错峰 180ms 也只在 2 秒内打完）。
   // 所以这里加一道进程级闸门：所有 m3u8 请求排队，相邻两次至少隔 PLAYLIST_GAP_MS。
   // 代价是起播变慢（12 格约 11 秒陆续到位），换来的是根本不触发流控。
-  const PLAYLIST_GAP_MS = 900;
+  const PLAYLIST_GAP_MS = 1200;
   let playlistGate = Promise.resolve();
   let playlistLastAt = 0;
   function playlistSlot() {
@@ -2882,10 +2882,25 @@
   // 所以验证成功后先静置、再单请求试探，确认真放行才逐格恢复，不能一口气把 12 格全打出去。
   const CAPTCHA_PROBE_TIMEOUT_MS = 8000;
   // 115 的 911 是账号级"临时保护"，解除后再次被请求就会重新上锁。
-  // 2.0.38 之前静置 2.5 秒就去探，等于刚开锁就撞门，越撞锁越久——这是"输对了还一直弹"的最后一层原因。
-  // 现在改成 30 秒起步、每轮递增，最多 4 轮，宁可慢，也不要把锁重新撞上。
-  const CAPTCHA_SETTLE_MS = 30000;
-  const CAPTCHA_RETRY_BACKOFF_MS = [30000, 45000, 60000, 90000];
+  // 2.0.38 之前静置 2.5 秒就去探，等于刚开锁就撞门，越撞锁越久。
+  //
+  // 2.0.41 修正：时间尺度整体上调一个数量级。
+  // 依据（全部来自成熟项目的公开实测，不是猜测）：
+  //   · CloudDrive2 官方说明——115 触发风控后"大约风控 20 分钟左右"，期间应停止一切请求；
+  //   · MoviePilot（u115.py）——命中"已达到当前访问上限"直接进 3600 秒冷却，绝不中途重试；
+  //   · AList / OpenList——115 驱动默认限速 2 次/秒，实战建议压到 1 次/秒，分页 100~500；
+  //   · 115 官方客服原话——"验证期间不要频繁切换设备或网络，也不要重复提交请求，以免反复触发验证"。
+  // 旧值 30 秒起步、最长 90 秒，全部落在风控窗口之内：每次探测都算一次"重复提交请求"，
+  // 于是刚验完就被重新上锁、又弹一次——这正是"输了 5 次还是弹"的直接原因。
+  // CAPTCHA_SETTLE_MS 从 30 秒提到 2 分钟：留出第一段恢复期，期间一个请求都不发。
+  // 退避表 3/5/10/15 分钟，累计约 35 分钟，足以覆盖 20 分钟风控窗口。
+  const CAPTCHA_SETTLE_MS = 120000;
+  const CAPTCHA_RETRY_BACKOFF_MS = [180000, 300000, 600000, 900000];
+  // 第 attempt 轮探测之前，累计已经静置了多久（给状态文案用，让"等了多久"可核对）。
+  function captchaWaitedMs(attempt) {
+    return CAPTCHA_SETTLE_MS +
+      CAPTCHA_RETRY_BACKOFF_MS.slice(0, Math.max(0, Number(attempt) || 0)).reduce((a, b) => a + b, 0);
+  }
   // 同一次受阻里，自动换新验证码的上限；超过就只做退避重试、把决定权交给用户。
   const CAPTCHA_REOPEN_LIMIT = 3;
   const CAPTCHA_REVERIFY_COOLDOWN_MS = 45000;
@@ -4355,6 +4370,35 @@
     return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
   }
 
+  // 把毫秒说成人话："35 秒" / "2 分 05 秒"。静置期以分钟计，只说"静置 30000 秒"没法看。
+  function formatWait(ms) {
+    const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+    if (total < 60) return total + ' 秒';
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return s ? m + ' 分 ' + (s < 10 ? '0' + s : s) + ' 秒' : m + ' 分钟';
+  }
+
+  // 静置期最怕"看起来像死机"。这里每秒把剩余时间写回浮层，用户才知道脚本真的在等 115 解锁，
+  // 而不是卡住了——2.0.38~2.0.40 三次反馈里，用户都在静置期内反复点「确定」，
+  // 而每次点击本身就是一次请求，正好把刚恢复的状态重新撞回去。
+  function waitWithCountdown(session, ms, label) {
+    const total = Math.max(0, Number(ms) || 0);
+    return new Promise(resolve => {
+      const end = Date.now() + total;
+      const tick = () => {
+        const dialog = captchaDialog;
+        if (!dialog || dialog.session !== session) return;
+        const left = Math.max(0, end - Date.now());
+        if (left <= 0) return;
+        setCaptchaDialogStatus(dialog, label + '：还要等 ' + formatWait(left) + '。这段时间请勿点「确定」，也勿刷新页面。');
+      };
+      tick();
+      const timer = setInterval(tick, 1000);
+      setTimeout(() => { clearInterval(timer); resolve(); }, total);
+    });
+  }
+
   // 恢复取流的相邻间隔：被 115 拦过之后 session.loadStaggerMs 会变大，这里取它和下限的较大值。
   function authSerialGap(session) {
     return Math.max(AUTH_SERIAL_MIN_GAP_MS, cellLoadStagger(session, 4));
@@ -4620,8 +4664,9 @@
     if (dialog && dialog.session === session) {
       setCaptchaDialogStatus(dialog, source === 'probe'
         ? '已检测到 115 放行，正在逐格恢复…'
-        : '验证已提交。现在静置 ' + Math.round(CAPTCHA_SETTLE_MS / 1000)
-          + ' 秒等 115 解锁（这段时间请别再点「确定」，也别点「我已验证」）…');
+        : '验证已提交。先静置 ' + formatWait(CAPTCHA_SETTLE_MS)
+          + ' 等 115 解除账号级风控（不是等验证码识别，是等服务器那边解锁）。'
+          + '这段时间请勿点「确定」、勿刷新页面——每一次点击都会被算作一次新请求，把刚恢复的状态重新撞回去。');
     }
     void startAuthRecovery(session, source === 'probe' ? 0 : CAPTCHA_SETTLE_MS);
   }
@@ -4633,7 +4678,7 @@
     try {
       let delay = Math.max(0, Number(firstDelay) || 0);
       for (let attempt = 0; attempt <= CAPTCHA_RETRY_BACKOFF_MS.length; attempt++) {
-        if (delay) await sleep(delay);
+        if (delay) await waitWithCountdown(session, delay, '等待 115 解除账号级风控');
         if (session.closed || !session.authBlocked) return;
         // 第一次试探顺带做双通道对比，把“为什么还被拦”直接写在浮层上；
         // 之后只做单请求试探，避免多打请求反而加重限速。
@@ -4658,11 +4703,14 @@
         const dialog = captchaDialog;
         const pinned = session.captchaDiag ? captchaDiagnoseText(session.captchaDiag) + '｜' : '';
         const text = next == null
-          ? pinned + '已静置 ' + Math.round((CAPTCHA_SETTLE_MS + 30000 + 45000 + 60000) / 1000)
-            + ' 秒仍是 911。请改用这条：关掉播放器 → 在 115 网页里用原生播放器播一个视频完成验证 → '
-            + '回来点「✅ 我已验证」。（v' + VERSION + '）'
-          : pinned + '第 ' + (attempt + 1) + ' 轮仍是 911，再等 ' + Math.round(next / 1000)
-            + ' 秒（共 ' + (CAPTCHA_RETRY_BACKOFF_MS.length + 1) + ' 轮，期间请勿重复点确定）。';
+          ? pinned + '已累计静置 ' + formatWait(captchaWaitedMs(attempt)) + ' 仍是 911。'
+            + '这说明验证码本身没问题（验证页已回调成功），卡住的是账号级风控还没到期。'
+            + '此时继续重试等于"重复提交请求"，只会反复触发——按 115 客服建议：关掉本页 → '
+            + '在 115 网页版（原生播放器所在的整页环境）进文件列表、弹出验证后完成一次 → 回来点「✅ 我已验证」。'
+            + '若仍不行，请把画面格数降到 6 格再试。（v' + VERSION + '）'
+          : pinned + '第 ' + (attempt + 1) + ' 轮仍是 911。已累计等 ' + formatWait(captchaWaitedMs(attempt))
+            + '，再等 ' + formatWait(next) + ' 后重试（共 ' + (CAPTCHA_RETRY_BACKOFF_MS.length + 1)
+            + ' 轮）。期间请勿点「确定」，也勿刷新。';
         if (dialog && dialog.session === session) setCaptchaDialogStatus(dialog, text);
         if (next == null) return;
         delay = next;
@@ -4678,7 +4726,8 @@
     clearTimeout(session.authTimer);
     const delay = CAPTCHA_RETRY_BACKOFF_MS[Math.min(attempt, CAPTCHA_RETRY_BACKOFF_MS.length - 1)];
     session.authRetries = attempt + 1;
-    session.roundMessage = '115 仍在拦截，正在降低请求频率重试（第 ' + (attempt + 1) + ' 次）';
+    session.roundMessage = '115 仍在拦截（第 ' + (attempt + 1) + ' 次），' + formatWait(delay)
+      + '后再试一次；这段间隔内不发任何请求';
     session.authTimer = setTimeout(async () => {
       session.authTimer = 0;
       if (session.closed || !session.authBlocked) return;
