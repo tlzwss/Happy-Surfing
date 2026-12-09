@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.41
+// @version      2.0.42
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -10,6 +10,7 @@
 // @connect      anxia.com
 // @connect      raw.githubusercontent.com
 // @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
 // @noframes
 // @run-at       document-idle
 // @license      MIT
@@ -2756,7 +2757,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.41';
+  const VERSION = '2.0.42';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2881,21 +2882,29 @@
   // 验证通过 ≠ 立刻放行：115 解除的是账号级临时保护，请求速率限制还在。
   // 所以验证成功后先静置、再单请求试探，确认真放行才逐格恢复，不能一口气把 12 格全打出去。
   const CAPTCHA_PROBE_TIMEOUT_MS = 8000;
-  // 115 的 911 是账号级"临时保护"，解除后再次被请求就会重新上锁。
-  // 2.0.38 之前静置 2.5 秒就去探，等于刚开锁就撞门，越撞锁越久。
+  // ── 2.0.42 关键修正：验证要送到"对的体系"里去 ─────────────────────────────
+  // 用户实测（每次都成功）：在 115 自己的播放器里播放 → 弹出验证码 → 点选 → 点确定 → 立即解除。
+  // 而我们在浮层里嵌 captchaapi.115.com 的验证框，输 5 次都解不掉。
   //
-  // 2.0.41 修正：时间尺度整体上调一个数量级。
-  // 依据（全部来自成熟项目的公开实测，不是猜测）：
-  //   · CloudDrive2 官方说明——115 触发风控后"大约风控 20 分钟左右"，期间应停止一切请求；
-  //   · MoviePilot（u115.py）——命中"已达到当前访问上限"直接进 3600 秒冷却，绝不中途重试；
-  //   · AList / OpenList——115 驱动默认限速 2 次/秒，实战建议压到 1 次/秒，分页 100~500；
-  //   · 115 官方客服原话——"验证期间不要频繁切换设备或网络，也不要重复提交请求，以免反复触发验证"。
-  // 旧值 30 秒起步、最长 90 秒，全部落在风控窗口之内：每次探测都算一次"重复提交请求"，
-  // 于是刚验完就被重新上锁、又弹一次——这正是"输了 5 次还是弹"的直接原因。
-  // CAPTCHA_SETTLE_MS 从 30 秒提到 2 分钟：留出第一段恢复期，期间一个请求都不发。
-  // 退避表 3/5/10/15 分钟，累计约 35 分钟，足以覆盖 20 分钟风控窗口。
-  const CAPTCHA_SETTLE_MS = 120000;
-  const CAPTCHA_RETRY_BACKOFF_MS = [180000, 300000, 600000, 900000];
+  // 原因不是时间、不是并发、也不是请求通道，而是"验证提交的域不对"：
+  //   · captchaapi.115.com/?ac=security_code 解除的是"网盘操作"那套临时保护（列表/下载等）；
+  //   · /api/video/m3u8/ 的 911 属于视频播放（vod）那套风控，只认在官方播放体系里完成的验证。
+  // 佐证（同类成熟脚本 115Master 的源码 utils/drive115/core.ts）：
+  //   它的 m3u8 地址拼法与我们完全一致（/api/video/m3u8/{pickcode}.m3u8，无参数），
+  //   但遇到 code 911 时不做任何自嵌验证，而是 GM_openInTab 打开 `https://115vod.com/?pickcode=`,
+  //   让用户在官方播放站里验证，验证完"回来刷新页面"。它验证完是立即生效的，不存在 20 分钟冷却。
+  //
+  // 所以：主路径改成"打开官方播放页验证"，嵌框只作参考；
+  // 同时把 2.0.41 那套分钟级静置收回来——既然验证是立即生效的，等 35 分钟纯属白等。
+  const VOD_PLAY_ORIGIN = 'https://115vod.com/';
+  function vodVerifyUrl(pickcode) {
+    const code = String(pickcode || '').trim();
+    return VOD_PLAY_ORIGIN + (code ? '?pickcode=' + encodeURIComponent(code) : '');
+  }
+  // 官方页验证完立即放行（用户实测），所以只需几秒缓冲，不必分钟级。
+  // 退避表保留"不要连续撞"的纪律即可；若一直不通，说明验证没做对，等再久也没用。
+  const CAPTCHA_SETTLE_MS = 6000;
+  const CAPTCHA_RETRY_BACKOFF_MS = [15000, 30000, 60000, 120000];
   // 第 attempt 轮探测之前，累计已经静置了多久（给状态文案用，让"等了多久"可核对）。
   function captchaWaitedMs(attempt) {
     return CAPTCHA_SETTLE_MS +
@@ -4370,7 +4379,7 @@
     return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
   }
 
-  // 把毫秒说成人话："35 秒" / "2 分 05 秒"。静置期以分钟计，只说"静置 30000 秒"没法看。
+  // 把毫秒说成人话："35 秒" / "2 分 05 秒"。退避表最长到 2 分钟，只报毫秒没法读。
   function formatWait(ms) {
     const total = Math.max(0, Math.round((Number(ms) || 0) / 1000));
     if (total < 60) return total + ' 秒';
@@ -4497,9 +4506,10 @@
     // 标题带版本号：用户截图时我一眼就能确认跑的是哪一版，不用再猜“他到底升级了没有”。
     const title = element('h3', 'captcha-title', '115 要求人机验证 · v' + VERSION);
     const hint = element('p', 'captcha-hint',
-      '请直接在下面的验证框里点选汉字完成验证（验证框里你自己点“确定”）。'
-      + '点完若 10 秒内画面没回来，就点下面的「✅ 我已验证，继续取流」——'
-      + '播放器会先静置几秒、再逐个恢复画面，避免刚放行就又被 115 拦下。');
+      '重要：视频取流的风控，只有「在 115 官方播放页里完成验证」才解得掉。'
+      + '下面这个嵌进来的验证框属于网盘操作那一套，对它通常无效——'
+      + '所以请先点「🔓 打开官方播放页验证」，在打开的页面里点选汉字并点「确定」，'
+      + '回来后点「✅ 我已验证」。官方页里验证是立即生效的，不用等。');
     const frameWrap = element('div', 'captcha-frame-wrap');
     const frame = document.createElement('iframe');
     frame.className = 'captcha-frame';
@@ -4535,21 +4545,25 @@
       if (!dialog.session) return;
       openCaptchaOverlay(dialog.session, dialog.session.captchaPickcode || '', true);
     });
-    // 「新窗口验证」在 2026-12 实测无效：新窗口打开的是 captchaapi 顶层页，
-    // 既回不了调（top 就是它自己），也不在视频播放上下文里，验证完账号照样 911。
-    // 换成"回 115 原生页验证"——就是用户平时能成功的那条路。
-    dialog.externalButton = addAction('↗ 去 115 里验证', () => {
+    // 2.0.42：不再只是"提示一句"，而是直接打开 115 官方播放站并带上本片 pickcode。
+    // 这是同类脚本（115Master）验证过的唯一有效路径：m3u8 的 911 只认在官方播放体系里完成的验证。
+    dialog.externalButton = addAction('🔓 打开官方播放页验证', () => {
       const session = dialog.session;
-      closeCaptchaDialog();
       if (!session || session.closed) return;
-      session.roundMessage = '请在 115 里点开任意视频、用原生播放器完成验证，再点右上「验证后继续取流」';
-      updateRoundControls(session);
+      const url = vodVerifyUrl(session.captchaPickcode || '');
+      let opened = false;
       try {
-        session.resumeButton?.focus?.();
-        session.resumeButton?.classList?.add('auth-resume-hint');
-        setTimeout(() => session.resumeButton?.classList?.remove('auth-resume-hint'), 8000);
-      } catch (_) { /* 忽略 */ }
-    });
+        if (typeof GM_openInTab === 'function') { GM_openInTab(url, { active: true, insert: true }); opened = true; }
+      } catch (_) { opened = false; }
+      if (!opened) {
+        try { window.open(url, '_blank', 'noopener'); opened = true; } catch (_) { opened = false; }
+      }
+      setCaptchaDialogStatus(dialog, opened
+        ? '已打开 ' + url + '。在那里完成验证并点「确定」，然后回来点下面的「✅ 我已验证」。'
+        : '没能自动打开窗口，请手动访问：' + url + '，验证完再回来点「✅ 我已验证」。');
+      if (session) session.roundMessage = '请在已打开的官方播放页完成验证，回来点「✅ 我已验证」';
+      updateRoundControls(session);
+    }, true);
     dialog.confirmButton = addAction('✅ 我已验证', () => {
       const session = dialog.session;
       if (!session) return;
@@ -4664,9 +4678,8 @@
     if (dialog && dialog.session === session) {
       setCaptchaDialogStatus(dialog, source === 'probe'
         ? '已检测到 115 放行，正在逐格恢复…'
-        : '验证已提交。先静置 ' + formatWait(CAPTCHA_SETTLE_MS)
-          + ' 等 115 解除账号级风控（不是等验证码识别，是等服务器那边解锁）。'
-          + '这段时间请勿点「确定」、勿刷新页面——每一次点击都会被算作一次新请求，把刚恢复的状态重新撞回去。');
+        : '验证已提交。' + formatWait(CAPTCHA_SETTLE_MS)
+          + '后逐格恢复取流（官方页里验证是立即生效的，这几秒只是缓冲，别反复点按钮）。');
     }
     void startAuthRecovery(session, source === 'probe' ? 0 : CAPTCHA_SETTLE_MS);
   }
@@ -4678,7 +4691,7 @@
     try {
       let delay = Math.max(0, Number(firstDelay) || 0);
       for (let attempt = 0; attempt <= CAPTCHA_RETRY_BACKOFF_MS.length; attempt++) {
-        if (delay) await waitWithCountdown(session, delay, '等待 115 解除账号级风控');
+        if (delay) await waitWithCountdown(session, delay, '等待恢复取流');
         if (session.closed || !session.authBlocked) return;
         // 第一次试探顺带做双通道对比，把“为什么还被拦”直接写在浮层上；
         // 之后只做单请求试探，避免多打请求反而加重限速。
@@ -4703,11 +4716,11 @@
         const dialog = captchaDialog;
         const pinned = session.captchaDiag ? captchaDiagnoseText(session.captchaDiag) + '｜' : '';
         const text = next == null
-          ? pinned + '已累计静置 ' + formatWait(captchaWaitedMs(attempt)) + ' 仍是 911。'
-            + '这说明验证码本身没问题（验证页已回调成功），卡住的是账号级风控还没到期。'
-            + '此时继续重试等于"重复提交请求"，只会反复触发——按 115 客服建议：关掉本页 → '
-            + '在 115 网页版（原生播放器所在的整页环境）进文件列表、弹出验证后完成一次 → 回来点「✅ 我已验证」。'
-            + '若仍不行，请把画面格数降到 6 格再试。（v' + VERSION + '）'
+          ? pinned + '已累计等待 ' + formatWait(captchaWaitedMs(attempt)) + ' 仍是 911。'
+            + '再等下去也不会自己好：m3u8 的 911 只认"在官方播放体系里完成的验证"，'
+            + '跟等多久无关。请点「🔓 打开官方播放页验证」，在打开的页面里完成验证'
+            + '（那边是立即生效的），回来再点「✅ 我已验证」。'
+            + '若那边也一直弹，请把画面格数降到 6 格再试。（v' + VERSION + '）'
           : pinned + '第 ' + (attempt + 1) + ' 轮仍是 911。已累计等 ' + formatWait(captchaWaitedMs(attempt))
             + '，再等 ' + formatWait(next) + ' 后重试（共 ' + (CAPTCHA_RETRY_BACKOFF_MS.length + 1)
             + ' 轮）。期间请勿点「确定」，也勿刷新。';

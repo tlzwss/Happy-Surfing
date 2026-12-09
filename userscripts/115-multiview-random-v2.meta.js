@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.41
+// @version      2.0.42
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -10,6 +10,7 @@
 // @connect      anxia.com
 // @connect      raw.githubusercontent.com
 // @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
 // @noframes
 // @run-at       document-idle
 // @license      MIT
