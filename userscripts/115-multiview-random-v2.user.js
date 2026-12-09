@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.36
+// @version      2.0.37
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2756,7 +2756,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.36';
+  const VERSION = '2.0.37';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -4428,7 +4428,8 @@
     layer.setAttribute('aria-label', '115 人机验证');
 
     const card = element('div', 'captcha-card');
-    const title = element('h3', 'captcha-title', '115 要求人机验证');
+    // 标题带版本号：用户截图时我一眼就能确认跑的是哪一版，不用再猜“他到底升级了没有”。
+    const title = element('h3', 'captcha-title', '115 要求人机验证 · v' + VERSION);
     const hint = element('p', 'captcha-hint',
       '请直接在下面的验证框里点选汉字完成验证。验证通过后播放器会先静置几秒、再逐个恢复画面，'
       + '避免刚放行就又被 115 拦下；期间请勿重复点“确定”。');
@@ -4497,18 +4498,42 @@
   }
 
   // 单请求试探：只取被拦的那一条 m3u8。这是唯一能确认"115 真放行了"的低成本办法。
-  async function captchaProbeOnce(pickcode) {
+  // preferPage=true 走页面通道（带登录 Cookie，与播放完全同一路），
+  // false 走后台通道（油猴 GM 请求，无 Cookie）。两者对比就是下面诊断的依据。
+  async function captchaProbeOnce(pickcode, preferPage = true) {
     if (!pickcode) return false;
     try {
       // 探测必须与被拦后的取流走同一条通道，否则"探测放行"并不代表真能播。
       const result = await requestText(
         'https://115.com/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8',
-        undefined, CAPTCHA_PROBE_TIMEOUT_MS, '验证探测', true
+        undefined, CAPTCHA_PROBE_TIMEOUT_MS, '验证探测', preferPage
       );
       return /^#EXTM3U/.test(String(result && result.text || '').replace(/^\uFEFF/, '').trim());
     } catch (_) {
       return false;
     }
+  }
+
+  // 双通道对比：同一条被拦的 m3u8，先用页面通道、再用后台通道各探一次。
+  // 结论只有三种，对应三套完全不同的修法：
+  //   页面通、后台不通 → 911 按“请求来源”判定（不带 Cookie 的后台请求被当程序化流量）
+  //   两条都不通        → 账号级临时保护还没解除（要等冷却或再验一次）
+  //   页面不通、后台通  → 异常，需要看具体状态码
+  async function captchaChannelDiagnose(pickcode) {
+    if (!pickcode) return null;
+    const page = await captchaProbeOnce(pickcode, true);
+    const background = await captchaProbeOnce(pickcode, false);
+    const diag = { page, background };
+    try { console.log('[115多画面] 双通道诊断', diag); } catch (_) { /* 忽略 */ }
+    return diag;
+  }
+
+  function captchaDiagnoseText(diag) {
+    if (!diag) return '';
+    if (diag.page && diag.background) return '通道诊断：两条通道都已放行，正在恢复…';
+    if (diag.page && !diag.background) return '通道诊断：页面通道（带登录态）已放行、后台通道仍被拦 → 拦截按请求来源判定';
+    if (!diag.page && diag.background) return '通道诊断：仅后台通道放行，页面通道被拦（异常，请把此提示发给作者）';
+    return '通道诊断：两条通道均被拦 → 账号临时保护仍未解除（请点「🔄 重新验证」再输一次）';
   }
 
   // 三条"已验证"的入口（页面回调 / 手动确认 / 新窗口验证后探测命中）全部收敛到这里。
@@ -4537,7 +4562,16 @@
       for (let attempt = 0; attempt <= CAPTCHA_RETRY_BACKOFF_MS.length; attempt++) {
         if (delay) await sleep(delay);
         if (session.closed || !session.authBlocked) return;
-        const cleared = await captchaProbeOnce(session.captchaPickcode);
+        // 第一次试探顺带做双通道对比，把“为什么还被拦”直接写在浮层上；
+        // 之后只做单请求试探，避免多打请求反而加重限速。
+        let diag = null;
+        let cleared;
+        if (attempt === 0) {
+          diag = await captchaChannelDiagnose(session.captchaPickcode);
+          cleared = diag ? diag.page : false;
+        } else {
+          cleared = await captchaProbeOnce(session.captchaPickcode);
+        }
         if (session.closed || !session.authBlocked) return;
         if (cleared) {
           const dialog = captchaDialog;
@@ -4548,9 +4582,10 @@
         const next = CAPTCHA_RETRY_BACKOFF_MS[attempt];
         const dialog = captchaDialog;
         const text = next == null
-          ? '115 仍在拦截。请点「🔄 重新验证」重新输码，或点「↗ 新窗口验证」。'
-          : '115 仍在拦截（已单请求试探 ' + (attempt + 1) + ' 次），' + Math.round(next / 1000)
-            + ' 秒后再试；持续被拦可点「🔄 重新验证」。';
+          ? '115 仍在拦截。请点「🔄 重新验证」重新输码，或点「↗ 新窗口验证」。（v' + VERSION + '）'
+          : ((diag && attempt === 0 ? captchaDiagnoseText(diag) + '｜' : '')
+            + '仍在拦截（已单请求试探 ' + (attempt + 1) + ' 次），' + Math.round(next / 1000)
+            + ' 秒后再试；持续被拦可点「🔄 重新验证」。');
         if (dialog && dialog.session === session) setCaptchaDialogStatus(dialog, text);
         if (next == null) return;
         delay = next;
