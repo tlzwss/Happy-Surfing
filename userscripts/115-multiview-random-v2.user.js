@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.38
+// @version      2.0.39
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2756,7 +2756,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.38';
+  const VERSION = '2.0.39';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2862,13 +2862,16 @@
   // 验证通过 ≠ 立刻放行：115 解除的是账号级临时保护，请求速率限制还在。
   // 所以验证成功后先静置、再单请求试探，确认真放行才逐格恢复，不能一口气把 12 格全打出去。
   const CAPTCHA_PROBE_TIMEOUT_MS = 8000;
-  const CAPTCHA_SETTLE_MS = 2500;
-  const CAPTCHA_RETRY_BACKOFF_MS = [2500, 5000, 10000, 20000, 30000];
+  // 115 的 911 是账号级"临时保护"，解除后再次被请求就会重新上锁。
+  // 2.0.38 之前静置 2.5 秒就去探，等于刚开锁就撞门，越撞锁越久——这是"输对了还一直弹"的最后一层原因。
+  // 现在改成 30 秒起步、每轮递增，最多 4 轮，宁可慢，也不要把锁重新撞上。
+  const CAPTCHA_SETTLE_MS = 30000;
+  const CAPTCHA_RETRY_BACKOFF_MS = [30000, 45000, 60000, 90000];
   // 同一次受阻里，自动换新验证码的上限；超过就只做退避重试、把决定权交给用户。
   const CAPTCHA_REOPEN_LIMIT = 3;
   const CAPTCHA_REVERIFY_COOLDOWN_MS = 45000;
   // 恢复取流时相邻两格的最小间隔。
-  const AUTH_SERIAL_MIN_GAP_MS = 1500;
+  const AUTH_SERIAL_MIN_GAP_MS = 5000;   // 恢复取流的最小间隔：比“换片”保守得多
   // Opt in from the browser console: localStorage.setItem('115-v2-timing', '1').
   // Timings contain no filenames, pickcodes, URLs, or account identifiers.
   const candidateTimings = new WeakMap();
@@ -4438,7 +4441,9 @@
     const frame = document.createElement('iframe');
     frame.className = 'captcha-frame';
     frame.setAttribute('title', '115 人机验证');
-    frame.setAttribute('referrerpolicy', 'same-origin');
+    // 原来是 same-origin：captchaapi.115.com 相对 115.com 是跨源，Referer 会被整个丢掉。
+    // 顶层窗口里验证时 Referer 是正常发出的，这里必须保持一致，否则 115 可能按“来源可疑”处理。
+    frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
     frame.setAttribute('allow', 'clipboard-write');
     frameWrap.append(frame);
 
@@ -4475,7 +4480,7 @@
         setCaptchaDialogStatus(dialog, '浏览器拦截了新窗口，请允许弹窗后重试，或直接在上面完成验证。');
         return;
       }
-      setCaptchaDialogStatus(dialog, '已在新窗口打开验证页；在那边的验证通过后，这里也会自动继续取流。');
+      setCaptchaDialogStatus(dialog, '已在新窗口打开验证页。在那边的「确定」提交成功后回到这里点「✅ 我已验证，继续取流」。');
     });
     dialog.confirmButton = addAction('✅ 我已验证', () => {
       const session = dialog.session;
@@ -4591,7 +4596,8 @@
     if (dialog && dialog.session === session) {
       setCaptchaDialogStatus(dialog, source === 'probe'
         ? '已检测到 115 放行，正在逐格恢复…'
-        : '验证已提交，正在等待 115 放行（先静置，再单请求试探）…');
+        : '验证已提交。现在静置 ' + Math.round(CAPTCHA_SETTLE_MS / 1000)
+          + ' 秒等 115 解锁（这段时间请别再点「确定」，也别点「我已验证」）…');
     }
     void startAuthRecovery(session, source === 'probe' ? 0 : CAPTCHA_SETTLE_MS);
   }
@@ -4628,9 +4634,11 @@
         const dialog = captchaDialog;
         const pinned = session.captchaDiag ? captchaDiagnoseText(session.captchaDiag) + '｜' : '';
         const text = next == null
-          ? pinned + '115 仍在拦截。请点「🔄 重新验证」重新输码，或点「↗ 新窗口验证」。（v' + VERSION + '）'
-          : pinned + '仍在拦截（已单请求试探 ' + (attempt + 1) + ' 次），' + Math.round(next / 1000)
-            + ' 秒后再试；持续被拦可点「🔄 重新验证」。';
+          ? pinned + '已静置 ' + Math.round((CAPTCHA_SETTLE_MS + 30000 + 45000 + 60000) / 1000)
+            + ' 秒仍是 911。请改用这条：关掉播放器 → 在 115 网页里用原生播放器播一个视频完成验证 → '
+            + '回来点「✅ 我已验证」。（v' + VERSION + '）'
+          : pinned + '第 ' + (attempt + 1) + ' 轮仍是 911，再等 ' + Math.round(next / 1000)
+            + ' 秒（共 ' + (CAPTCHA_RETRY_BACKOFF_MS.length + 1) + ' 轮，期间请勿重复点确定）。';
         if (dialog && dialog.session === session) setCaptchaDialogStatus(dialog, text);
         if (next == null) return;
         delay = next;
