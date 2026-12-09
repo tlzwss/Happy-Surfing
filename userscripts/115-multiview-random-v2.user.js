@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.37
+// @version      2.0.38
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2756,7 +2756,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.37';
+  const VERSION = '2.0.38';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -4431,8 +4431,9 @@
     // 标题带版本号：用户截图时我一眼就能确认跑的是哪一版，不用再猜“他到底升级了没有”。
     const title = element('h3', 'captcha-title', '115 要求人机验证 · v' + VERSION);
     const hint = element('p', 'captcha-hint',
-      '请直接在下面的验证框里点选汉字完成验证。验证通过后播放器会先静置几秒、再逐个恢复画面，'
-      + '避免刚放行就又被 115 拦下；期间请勿重复点“确定”。');
+      '请直接在下面的验证框里点选汉字完成验证（验证框里你自己点“确定”）。'
+      + '点完若 10 秒内画面没回来，就点下面的「✅ 我已验证，继续取流」——'
+      + '播放器会先静置几秒、再逐个恢复画面，避免刚放行就又被 115 拦下。');
     const frameWrap = element('div', 'captcha-frame-wrap');
     const frame = document.createElement('iframe');
     frame.className = 'captcha-frame';
@@ -4500,18 +4501,39 @@
   // 单请求试探：只取被拦的那一条 m3u8。这是唯一能确认"115 真放行了"的低成本办法。
   // preferPage=true 走页面通道（带登录 Cookie，与播放完全同一路），
   // false 走后台通道（油猴 GM 请求，无 Cookie）。两者对比就是下面诊断的依据。
-  async function captchaProbeOnce(pickcode, preferPage = true) {
-    if (!pickcode) return false;
+  // 返回详情而不是布尔值：911 和"这个地址已失效"看起来都是"没放行"，
+  // 但修法完全相反，必须把 115 的脸色（HTTP 码 / 业务码）原样留下来。
+  async function captchaProbeDetail(pickcode, preferPage = true) {
+    if (!pickcode) return { ok: false, status: 0, code: null, note: '没有 pickcode' };
     try {
       // 探测必须与被拦后的取流走同一条通道，否则"探测放行"并不代表真能播。
       const result = await requestText(
         'https://115.com/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8',
         undefined, CAPTCHA_PROBE_TIMEOUT_MS, '验证探测', preferPage
       );
-      return /^#EXTM3U/.test(String(result && result.text || '').replace(/^\uFEFF/, '').trim());
-    } catch (_) {
-      return false;
+      const text = String(result && result.text || '').replace(/^\uFEFF/, '').trim();
+      if (/^#EXTM3U/.test(text)) return { ok: true, status: 200, code: null, note: '' };
+      // HTTP 200 但不是 m3u8：115 用 JSON 报错，911=要人机验证，其它码=业务错误
+      let code = null, msg = '';
+      try {
+        const data = JSON.parse(text);
+        code = data.code ?? data.errno ?? data.errNo ?? null;
+        msg = String(data.error || data.msg || data.message || '');
+      } catch (_) { msg = text.slice(0, 40); }
+      return {
+        ok: false, status: 200, code,
+        note: (code != null ? 'code ' + code : '非 m3u8') + (msg ? ' ' + msg.slice(0, 24) : '')
+      };
+    } catch (error) {
+      return {
+        ok: false, status: Number(error && error.httpStatus) || 0, code: null,
+        note: String(error && error.message || error).slice(0, 40)
+      };
     }
+  }
+
+  async function captchaProbeOnce(pickcode, preferPage = true) {
+    return (await captchaProbeDetail(pickcode, preferPage)).ok;
   }
 
   // 双通道对比：同一条被拦的 m3u8，先用页面通道、再用后台通道各探一次。
@@ -4521,24 +4543,45 @@
   //   页面不通、后台通  → 异常，需要看具体状态码
   async function captchaChannelDiagnose(pickcode) {
     if (!pickcode) return null;
-    const page = await captchaProbeOnce(pickcode, true);
-    const background = await captchaProbeOnce(pickcode, false);
-    const diag = { page, background };
+    const page = await captchaProbeDetail(pickcode, true);
+    const background = await captchaProbeDetail(pickcode, false);
+    const diag = { page, background, at: Date.now() };
     try { console.log('[115多画面] 双通道诊断', diag); } catch (_) { /* 忽略 */ }
     return diag;
   }
 
+  // 把一次探测浓缩成两个字：通 / 911 / HTTP405 / code990003，方便塞进状态行
+  function captchaProbeTag(result) {
+    if (!result) return '未知';
+    if (result.ok) return '通';
+    if (Number(result.code) === 911) return '911';
+    // 115 的拦截有时是纯 HTTP 405，不走到业务码，按 911 同类处理
+    if ([401, 403, 405, 429].includes(result.status)) return '911(HTTP' + result.status + ')';
+    if (result.status === 404) return 'HTTP404';
+    if (result.status === 200) return '非m3u8' + (result.code != null ? '(code' + result.code + ')' : '');
+    return result.status ? 'HTTP' + result.status : '网络错';
+  }
+
   function captchaDiagnoseText(diag) {
     if (!diag) return '';
-    if (diag.page && diag.background) return '通道诊断：两条通道都已放行，正在恢复…';
-    if (diag.page && !diag.background) return '通道诊断：页面通道（带登录态）已放行、后台通道仍被拦 → 拦截按请求来源判定';
-    if (!diag.page && diag.background) return '通道诊断：仅后台通道放行，页面通道被拦（异常，请把此提示发给作者）';
-    return '通道诊断：两条通道均被拦 → 账号临时保护仍未解除（请点「🔄 重新验证」再输一次）';
+    const tag = '（页面 ' + captchaProbeTag(diag.page) + ' / 后台 ' + captchaProbeTag(diag.background) + '）';
+    if (diag.page.ok && diag.background.ok) return '通道诊断：两条通道都已放行' + tag;
+    if (diag.page.ok && !diag.background.ok) return '通道诊断：页面通道已放行、后台被拦 → 拦截按来源判定' + tag;
+    if (!diag.page.ok && diag.background.ok) return '通道诊断：只有后台通道放行（异常，请把此提示发给作者）' + tag;
+    // 两条都不通：先排除"这个视频地址本身失效"，那和账号被拦是两件事
+    if (diag.page.status === 200 && diag.page.code != null && Number(diag.page.code) !== 911) {
+      return '通道诊断：返回 code ' + diag.page.code + ' 而不是 911 → 该视频地址已失效，重新取流即可' + tag;
+    }
+    if (diag.page.status === 404) return '通道诊断：页面通道 404 → pickcode 失效，重新取流即可' + tag;
+    if (!diag.page.status) return '通道诊断：页面通道请求没发出去（网络/CORS）' + tag;
+    return '通道诊断：两条都是 911 → 账号临时保护仍未解除' + tag;
   }
 
   // 三条"已验证"的入口（页面回调 / 手动确认 / 新窗口验证后探测命中）全部收敛到这里。
   function onCaptchaVerified(session, source) {
     if (!session || session.closed) return;
+    clearTimeout(session.authVerifyTimer);
+    session.authVerifyTimer = 0;
     session.authVerifiedAt = Date.now();
     session.authRounds = (Number(session.authRounds) || 0) + 1;
     session.captchaRounds = 0;
@@ -4564,11 +4607,13 @@
         if (session.closed || !session.authBlocked) return;
         // 第一次试探顺带做双通道对比，把“为什么还被拦”直接写在浮层上；
         // 之后只做单请求试探，避免多打请求反而加重限速。
-        let diag = null;
         let cleared;
         if (attempt === 0) {
-          diag = await captchaChannelDiagnose(session.captchaPickcode);
-          cleared = diag ? diag.page : false;
+          const diag = await captchaChannelDiagnose(session.captchaPickcode);
+          // 结论钉在 session 上：后面每次刷新状态都带着它，不会像 2.0.37 那样
+          // 只在第 1 次出现、随后被"仍在拦截"盖掉（用户看到的就只剩结论的残片）。
+          if (diag) session.captchaDiag = diag;
+          cleared = diag ? diag.page.ok : false;
         } else {
           cleared = await captchaProbeOnce(session.captchaPickcode);
         }
@@ -4581,11 +4626,11 @@
         }
         const next = CAPTCHA_RETRY_BACKOFF_MS[attempt];
         const dialog = captchaDialog;
+        const pinned = session.captchaDiag ? captchaDiagnoseText(session.captchaDiag) + '｜' : '';
         const text = next == null
-          ? '115 仍在拦截。请点「🔄 重新验证」重新输码，或点「↗ 新窗口验证」。（v' + VERSION + '）'
-          : ((diag && attempt === 0 ? captchaDiagnoseText(diag) + '｜' : '')
-            + '仍在拦截（已单请求试探 ' + (attempt + 1) + ' 次），' + Math.round(next / 1000)
-            + ' 秒后再试；持续被拦可点「🔄 重新验证」。');
+          ? pinned + '115 仍在拦截。请点「🔄 重新验证」重新输码，或点「↗ 新窗口验证」。（v' + VERSION + '）'
+          : pinned + '仍在拦截（已单请求试探 ' + (attempt + 1) + ' 次），' + Math.round(next / 1000)
+            + ' 秒后再试；持续被拦可点「🔄 重新验证」。';
         if (dialog && dialog.session === session) setCaptchaDialogStatus(dialog, text);
         if (next == null) return;
         delay = next;
@@ -4649,13 +4694,33 @@
     dialog.layer.hidden = false;
     clearTimeout(dialog.timer);
     dialog.timer = 0;
-    // 打开就盯着：用户可能在别的标签页/新窗口里验证完，退避探测会接住。
-    scheduleAuthRetry(session, 0);
+    // 关键：这里绝不能"打开就探测"。
+    // 2.0.37 就是在这里 scheduleAuthRetry(session, 0)，于是用户还在看验证码、一个字都没输，
+    // 播放器已经按 [2.5,5,10,20,30] 秒连探 5 次，全部失败后把状态写成
+    // "仍在拦截（已单请求试探 5 次）"——看起来像"验证无效"，其实一次都没提交过。
+    // 现在只有真正的"已验证"信号（验证页回调 / 手动确认 / 新窗口）才允许发探测请求。
+    scheduleVerifyWatchdog(session, dialog);
+  }
+
+  // 打开后只"提示"、不发请求：20 秒还没有任何验证成功信号，就提醒用户手动确认。
+  function scheduleVerifyWatchdog(session, dialog) {
+    clearTimeout(session.authVerifyTimer);
+    session.authVerifyTimer = setTimeout(() => {
+      session.authVerifyTimer = 0;
+      if (!session || session.closed || !session.authBlocked) return;
+      if (!dialog || dialog.session !== session || dialog.layer.hidden) return;
+      if (session.authVerifiedAt) return;
+      setCaptchaDialogStatus(dialog, '还没收到"验证成功"信号。若已点过验证框里的「确定」，请点下方「✅ 我已验证，继续取流」。');
+    }, 20000);
   }
 
   function closeCaptchaDialog() {
     const dialog = captchaDialog;
     if (!dialog) return;
+    if (dialog.session) {
+      clearTimeout(dialog.session.authVerifyTimer);
+      dialog.session.authVerifyTimer = 0;
+    }
     clearTimeout(dialog.timer);
     dialog.timer = 0;
     dialog.session = null;
@@ -9768,6 +9833,8 @@
     session.fullDiskSource?.controller.abort();
     clearTimeout(session.authTimer);
     session.authTimer = 0;
+    clearTimeout(session.authVerifyTimer);
+    session.authVerifyTimer = 0;
     session.authRecovering = false;
     closeCaptchaDialog();
     if (!fullDiskOverlay.hidden) closeExploreDialog();
@@ -9826,7 +9893,7 @@
         failedCount: 0, failedPickcodes: new Set(), authBlocked: false, resumeButton: null,
         loadStaggerMs: CELL_LOAD_STAGGER_MS, captchaPickcode: '', captchaOpen: false,
         authVerifiedAt: 0, authRounds: 0, captchaRounds: 0, authRetries: 0,
-        authRecovering: false, authTimer: 0,
+        authRecovering: false, authTimer: 0, authVerifyTimer: 0, captchaDiag: null,
         abort: new AbortController(), folderPaths: new Map(), closed: false, globalPaused: false,
         layoutCount: indexed.settings.layoutCount, layoutMode: indexed.settings.layoutMode || 'grid',
         standardLayoutCount: indexed.settings.layoutMode === 'grid' ? indexed.settings.layoutCount : 4,
