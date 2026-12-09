@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.34
+// @version      2.0.36
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2756,7 +2756,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.34';
+  const VERSION = '2.0.36';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2842,17 +2842,33 @@
   }
   function noteFlowControlHit(session) {
     if (!session) return;
-    const next = Math.round((Number(session.loadStaggerMs) || CELL_LOAD_STAGGER_MS) * 1.8);
-    session.loadStaggerMs = Math.min(800, Math.max(CELL_LOAD_STAGGER_MS, next));
+    // 上限放到 6 秒：验证码只解除"账号级临时保护"，不解除请求速率限制；
+    // 恢复取流时若还按 180ms 密集打过去，会立刻再被拦（表现为"验证码永远过不去"）。
+    const next = Math.round((Number(session.loadStaggerMs) || CELL_LOAD_STAGGER_MS) * 2.2);
+    session.loadStaggerMs = Math.min(6000, Math.max(CELL_LOAD_STAGGER_MS, next));
+  }
+  // 成功取到一格的流之后，逐步回调错开间隔（不低于默认值），避免一次被拦就永久变慢。
+  function noteFlowClear(session) {
+    if (!session) return;
+    const current = Number(session.loadStaggerMs) || CELL_LOAD_STAGGER_MS;
+    if (current <= CELL_LOAD_STAGGER_MS) return;
+    session.loadStaggerMs = Math.max(CELL_LOAD_STAGGER_MS, Math.round(current * 0.7));
   }
 
   // 115 的 911 人机验证页（captchaapi.115.com/?ac=security_code）本身是可以被 iframe 嵌入的：
   // 它验证成功后调用 top[cb]()，并在账号级解除临时保护。所以直接把这一页透传进播放器面板，
   // 用户不用切到 115 网页、也不用关掉重开播放器。
   const CAPTCHA_PAGE_ORIGIN = 'https://captchaapi.115.com/';
-  const CAPTCHA_PROBE_INTERVAL_MS = 5000;
+  // 验证通过 ≠ 立刻放行：115 解除的是账号级临时保护，请求速率限制还在。
+  // 所以验证成功后先静置、再单请求试探，确认真放行才逐格恢复，不能一口气把 12 格全打出去。
   const CAPTCHA_PROBE_TIMEOUT_MS = 8000;
-  const CAPTCHA_MAX_PROBES = 24;
+  const CAPTCHA_SETTLE_MS = 2500;
+  const CAPTCHA_RETRY_BACKOFF_MS = [2500, 5000, 10000, 20000, 30000];
+  // 同一次受阻里，自动换新验证码的上限；超过就只做退避重试、把决定权交给用户。
+  const CAPTCHA_REOPEN_LIMIT = 3;
+  const CAPTCHA_REVERIFY_COOLDOWN_MS = 45000;
+  // 恢复取流时相邻两格的最小间隔。
+  const AUTH_SERIAL_MIN_GAP_MS = 1500;
   // Opt in from the browser console: localStorage.setItem('115-v2-timing', '1').
   // Timings contain no filenames, pickcodes, URLs, or account identifiers.
   const candidateTimings = new WeakMap();
@@ -3356,7 +3372,8 @@
     throw new Error('播放列表为空，视频可能尚未完成转码');
   }
 
-  function requestText(url, signal, timeout = 20000, label = '获取播放列表') {
+  // 后台 GM 请求：不受页面 CORS 限制，但没有页面的 Cookie / Sec-Fetch-* 指纹。
+  function gmRequestText(url, signal, timeout = 20000, label = '获取播放列表') {
     return new Promise((resolve, reject) => {
       let handle;
       let settled = false;
@@ -3391,6 +3408,63 @@
           onabort: () => finish(new DOMException('请求已取消', 'AbortError'))
         });
       } catch (error) { finish(error); }
+    });
+  }
+
+  function isSameOriginUrl(url) {
+    try { return new URL(url, location.href).origin === location.origin; } catch (_) { return false; }
+  }
+
+  // 页面上下文的直连请求：带登录 Cookie、真实 Referer、Sec-Fetch-Site: same-origin，
+  // 与 115 网页自己取流完全一致。911 的判定不只看账号状态，也看"这次请求像不像浏览器自愿发的"：
+  // 后台 GM 请求（无 Cookie、Sec-Fetch-Site: none）会被按匿名流量单独拦下。
+  // 这就是"网页里输一次验证码就通、播放器里输十次还被拦"的差别所在。
+  function pageFetchText(url, signal, timeout, label) {
+    return new Promise((resolve, reject) => {
+      const controller = new AbortController();
+      let settled = false;
+      const finish = (error, response) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        if (error) reject(error); else resolve(response);
+      };
+      const cancel = () => finish(new DOMException('已关闭播放器', 'AbortError'));
+      const timer = setTimeout(() => {
+        finish(new Error(`${label}超时（${Math.round(timeout / 1000)}秒）`));
+        try { controller.abort(); } catch (_) { /* 忽略 */ }
+      }, timeout);
+      if (signal?.aborted) return cancel();
+      signal?.addEventListener('abort', cancel, { once: true });
+      let target;
+      try { target = trustedUrl(url); } catch (error) { return finish(error); }
+      fetch(target, {
+        method: 'GET', credentials: 'include', cache: 'no-store', redirect: 'follow',
+        headers: { Accept: '*/*' }, signal: controller.signal
+      }).then(response => {
+        return response.text().then(text => {
+          if (response.status < 200 || response.status >= 300) {
+            const error = new Error(`${label}失败（HTTP ${response.status}）`);
+            error.httpStatus = response.status;
+            return finish(error);
+          }
+          finish(null, { text, url: trustedUrl(response.url || url) });
+        });
+      }).catch(error => {
+        if (error && error.name === 'AbortError') return finish(new DOMException('已关闭播放器', 'AbortError'));
+        finish(error);
+      });
+    });
+  }
+
+  // preferPage=true 时，同源 URL 先走页面 fetch（带 Cookie），只有在"请求根本没发出去"
+  // 的情况下（CORS/网络类型错误）才回退 GM；HTTP 状态码与 911 属于真实业务结果，必须原样上抛。
+  function requestText(url, signal, timeout = 20000, label = '获取播放列表', preferPage = false) {
+    if (!preferPage || !isSameOriginUrl(url)) return gmRequestText(url, signal, timeout, label);
+    return pageFetchText(url, signal, timeout, label).catch(error => {
+      if (error && (error.name === 'AbortError' || error.httpStatus != null)) throw error;
+      return gmRequestText(url, signal, timeout, label);
     });
   }
 
@@ -4119,8 +4193,19 @@
       revealCellHeading(cell, 'programmatic');
       cell.quality.textContent = playlistRejected ? '取流已暂停' : '等待验证';
       // 只在第一次触发时弹窗：12 格同时被拦也只会开一个，避免连续抢焦点。
+      // 刚验证过就又被拦时，绝不立刻换一张新验证码（这正是"输了码还一直弹"的死循环）：
+      // 先降低请求频率后台重试，连续三次仍不放行，才认为确实需要再验证一次。
       if (!playlistRejected && !(captchaDialog && captchaDialog.session)) {
-        openCaptchaOverlay(session, session.captchaPickcode || '', false);
+        const sinceVerified = Date.now() - (Number(session.authVerifiedAt) || 0);
+        const rounds = Number(session.captchaRounds) || 0;
+        if ((Number(session.authRounds) || 0) > 0 && sinceVerified < CAPTCHA_REVERIFY_COOLDOWN_MS) {
+          scheduleAuthRetry(session);
+        } else if (rounds < CAPTCHA_REOPEN_LIMIT) {
+          session.captchaRounds = rounds + 1;
+          openCaptchaOverlay(session, session.captchaPickcode || '', false);
+        } else {
+          scheduleAuthRetry(session);
+        }
       }
       updateRoundControls(session);
       console.warn('[115多画面 ' + VERSION + '] ' + cell.slotId + '：' + message);
@@ -4244,6 +4329,15 @@
     console.warn('[115多画面 ' + VERSION + '] ' + cell.slotId + '：' + message);
   }
 
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+  }
+
+  // 恢复取流的相邻间隔：被 115 拦过之后 session.loadStaggerMs 会变大，这里取它和下限的较大值。
+  function authSerialGap(session) {
+    return Math.max(AUTH_SERIAL_MIN_GAP_MS, cellLoadStagger(session, 4));
+  }
+
   async function resumeAfterAuth(session) {
     if (session.closed || !session.authBlocked || session.resumeButton.disabled) return;
     const canReload = cell => cell && cell.item && cell.index < session.layoutCount &&
@@ -4256,42 +4350,43 @@
       setStatus(cell, '正在重新获取播放地址…');
       return loadCell(session, cell, cell.item, probe);
     };
-    const wasPlaylistRejected = session.playlistRejected;
-    if (wasPlaylistRejected && targets.length) {
-      const probe = targets.shift();
-      session.resumeButton.disabled = true;
-      probe.authBlocked = true;
-      try {
-        if (!await load(probe, true) || session.closed) return;
-        probe.authBlocked = false;
-      } finally {
-        session.resumeButton.disabled = false;
-      }
-    }
+    clearTimeout(session.authTimer);
+    session.authTimer = 0;
+    session.resumeButton.disabled = true;
     session.authBlocked = false;
     session.playlistRejected = false;
-    session.roundMessage = '已恢复取流，正在重新加载受阻的窗口';
+    session.authRetries = 0;
+    session.roundMessage = '115 已放行，正在逐格恢复（每次只请求一格，避免再次触发流控）';
     closeCaptchaDialog();
-    for (const cell of targets) {
-      if (session.closed || session.authBlocked) break;
-      if (!canReload(cell)) continue;
-      cell.authBlocked = false;
-      if (wasPlaylistRejected) await load(cell);
-      else void load(cell);
+    try {
+      // 关键：串行。以前是 12 格同时 void load()，验证一通过就又是一次并发冲击，
+      // 立刻被重新拦下 —— 用户看到的现象就是"输入验证码后立刻又弹一个"。
+      let first = true;
+      for (const cell of targets) {
+        if (session.closed || session.authBlocked) break;
+        if (!canReload(cell)) continue;
+        cell.authBlocked = false;
+        if (!first) await sleep(authSerialGap(session));
+        if (session.closed || session.authBlocked) break;
+        first = false;
+        const ok = await load(cell);
+        if (ok !== true) break;   // 又被拦：failCell 已把 authBlocked 置回，本轮停下
+        noteFlowClear(session);
+      }
+      if (!session.closed && !session.authBlocked) session.roundMessage = '已恢复取流';
+    } finally {
+      session.resumeButton.disabled = false;
+      processPendingAutoAdvances(session);
+      updateRoundControls(session);
+      if (session.fullDiskSource) refillSessionFullDisk(session);
     }
-    processPendingAutoAdvances(session);
-    updateRoundControls(session);
-    if (session.fullDiskSource) refillSessionFullDisk(session);
   }
 
-  // ── 911 人机验证：就地透传 ────────────────────────────────────────────────
-  // 触发流控时不再只丢一句"请先去 115 网页完成验证"，而是把 115 自己的验证页
-  // 直接嵌进播放器：用户在原来的位置点选验证码即可，验证通过后自动继续取流。
-  // 四种"验证已完成"的判定，任意命中一个就恢复：
-  //   ① 验证页回调 top[cb]()（115 官方约定，最准也最快）
-  //   ② 后台每 5 秒探一次被拦的那个 m3u8，能拿到 #EXTM3U 即视为已放行
-  //   ③ 用户点"我已验证，继续取流"
-  //   ④ 用户在新窗口里验证完，探测同样会命中
+  // ── 911 人机验证：就地透传 + 限速恢复 ─────────────────────────────────────
+  // 115 的 911 是"账号级临时保护"：验证码解除的是这道保护，不解除请求速率限制。
+  // 所以验证通过后绝不能立刻把 12 格重新打出去——那会马上再被拦一次，
+  // 用户看到的现象就是"验证码明明输对了，却一个接一个地弹"。
+  // 这里的顺序固定为：验证通过 → 静置 → 单请求试探 → 不通过就退避重试 → 通过后逐格串行恢复。
   let captchaDialog = null;
 
   function captchaCallbackName() {
@@ -4335,7 +4430,8 @@
     const card = element('div', 'captcha-card');
     const title = element('h3', 'captcha-title', '115 要求人机验证');
     const hint = element('p', 'captcha-hint',
-      '请直接在下面的验证框里点选汉字完成验证。验证通过后播放器会自动继续取流，不需要关闭或重开播放器。');
+      '请直接在下面的验证框里点选汉字完成验证。验证通过后播放器会先静置几秒、再逐个恢复画面，'
+      + '避免刚放行就又被 115 拦下；期间请勿重复点“确定”。');
     const frameWrap = element('div', 'captcha-frame-wrap');
     const frame = document.createElement('iframe');
     frame.className = 'captcha-frame';
@@ -4351,7 +4447,7 @@
     const actions = element('div', 'captcha-actions');
     const dialog = {
       layer, frame, status, actions, callbackName: '',
-      session: null, probes: 0, timer: 0, loadedAt: 0, closing: false
+      session: null, timer: 0, loadedAt: 0, closing: false
     };
 
     const addAction = (label, handler, primary = false) => {
@@ -4365,10 +4461,11 @@
       actions.append(button);
       return button;
     };
-    dialog.reloadButton = addAction('🔄 换一张', () => {
-      if (dialog.session) openCaptchaOverlay(dialog.session, dialog.session.captchaPickcode || '', true);
+    dialog.reloadButton = addAction('🔄 重新验证', () => {
+      if (!dialog.session) return;
+      openCaptchaOverlay(dialog.session, dialog.session.captchaPickcode || '', true);
     });
-    dialog.externalButton = addAction('↗ 新窗口打开', () => {
+    dialog.externalButton = addAction('↗ 新窗口验证', () => {
       const name = dialog.callbackName || captchaCallbackName();
       dialog.callbackName = name;
       const win = window.open(captchaPageUrl(name), '_blank', 'width=620,height=680');
@@ -4377,15 +4474,12 @@
         return;
       }
       setCaptchaDialogStatus(dialog, '已在新窗口打开验证页；在那边的验证通过后，这里也会自动继续取流。');
-      if (dialog.session) scheduleCaptchaProbe(dialog.session, CAPTCHA_PROBE_INTERVAL_MS);
     });
-    dialog.confirmButton = addAction('✅ 我已验证，继续取流', () => {
+    dialog.confirmButton = addAction('✅ 我已验证', () => {
       const session = dialog.session;
       if (!session) return;
-      setCaptchaDialogStatus(dialog, '正在按"已验证"继续取流…');
-      closeCaptchaDialog();
-      if (session.closed || !session.authBlocked) return;
-      void resumeAfterAuth(session);
+      // 用户手动确认：不直接恢复，仍然走"静置→单请求试探"，否则又是一次并发冲击。
+      onCaptchaVerified(session, 'manual');
     }, true);
     dialog.laterButton = addAction('稍后处理', () => {
       closeCaptchaDialog();
@@ -4402,12 +4496,14 @@
     dialog.status.textContent = text;
   }
 
+  // 单请求试探：只取被拦的那一条 m3u8。这是唯一能确认"115 真放行了"的低成本办法。
   async function captchaProbeOnce(pickcode) {
     if (!pickcode) return false;
     try {
+      // 探测必须与被拦后的取流走同一条通道，否则"探测放行"并不代表真能播。
       const result = await requestText(
         'https://115.com/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8',
-        undefined, CAPTCHA_PROBE_TIMEOUT_MS, '验证探测'
+        undefined, CAPTCHA_PROBE_TIMEOUT_MS, '验证探测', true
       );
       return /^#EXTM3U/.test(String(result && result.text || '').replace(/^\uFEFF/, '').trim());
     } catch (_) {
@@ -4415,37 +4511,82 @@
     }
   }
 
-  function scheduleCaptchaProbe(session, delay = CAPTCHA_PROBE_INTERVAL_MS) {
+  // 三条"已验证"的入口（页面回调 / 手动确认 / 新窗口验证后探测命中）全部收敛到这里。
+  function onCaptchaVerified(session, source) {
+    if (!session || session.closed) return;
+    session.authVerifiedAt = Date.now();
+    session.authRounds = (Number(session.authRounds) || 0) + 1;
+    session.captchaRounds = 0;
+    // 被拦过就把恢复间隔直接放大，避免"刚放行又撞车"。
+    noteFlowControlHit(session);
     const dialog = captchaDialog;
-    if (!dialog || !dialog.session || !session || session.closed) return;
-    clearTimeout(dialog.timer);
-    dialog.timer = setTimeout(() => { void runCaptchaProbe(session); }, delay);
+    if (dialog && dialog.session === session) {
+      setCaptchaDialogStatus(dialog, source === 'probe'
+        ? '已检测到 115 放行，正在逐格恢复…'
+        : '验证已提交，正在等待 115 放行（先静置，再单请求试探）…');
+    }
+    void startAuthRecovery(session, source === 'probe' ? 0 : CAPTCHA_SETTLE_MS);
   }
 
-  async function runCaptchaProbe(session) {
-    const dialog = captchaDialog;
-    if (!dialog || !dialog.session || dialog.session !== session || session.closed) return;
-    if (dialog.probes >= CAPTCHA_MAX_PROBES) {
-      setCaptchaDialogStatus(dialog, '暂时还没检测到验证通过。可以点"✅ 我已验证，继续取流"，或点"🔄 换一张"重新验证。');
-      return;
+  // 静置 → 单请求试探 → 未放行则按退避表继续试探；放行才逐格恢复。
+  async function startAuthRecovery(session, firstDelay) {
+    if (!session || session.closed || !session.authBlocked || session.authRecovering) return;
+    session.authRecovering = true;
+    try {
+      let delay = Math.max(0, Number(firstDelay) || 0);
+      for (let attempt = 0; attempt <= CAPTCHA_RETRY_BACKOFF_MS.length; attempt++) {
+        if (delay) await sleep(delay);
+        if (session.closed || !session.authBlocked) return;
+        const cleared = await captchaProbeOnce(session.captchaPickcode);
+        if (session.closed || !session.authBlocked) return;
+        if (cleared) {
+          const dialog = captchaDialog;
+          if (dialog && dialog.session === session) setCaptchaDialogStatus(dialog, '验证已通过，正在逐格恢复…');
+          await resumeAfterAuth(session);
+          return;
+        }
+        const next = CAPTCHA_RETRY_BACKOFF_MS[attempt];
+        const dialog = captchaDialog;
+        const text = next == null
+          ? '115 仍在拦截。请点「🔄 重新验证」重新输码，或点「↗ 新窗口验证」。'
+          : '115 仍在拦截（已单请求试探 ' + (attempt + 1) + ' 次），' + Math.round(next / 1000)
+            + ' 秒后再试；持续被拦可点「🔄 重新验证」。';
+        if (dialog && dialog.session === session) setCaptchaDialogStatus(dialog, text);
+        if (next == null) return;
+        delay = next;
+      }
+    } finally {
+      session.authRecovering = false;
     }
-    dialog.probes++;
-    const cleared = await captchaProbeOnce(session.captchaPickcode);
-    if (session.closed || !captchaDialog || captchaDialog !== dialog || dialog.session !== session) return;
-    if (cleared) {
-      setCaptchaDialogStatus(dialog, '验证已通过，正在继续取流…');
-      closeCaptchaDialog();
-      void resumeAfterAuth(session);
-      return;
-    }
-    setCaptchaDialogStatus(dialog,
-      '等待验证完成…（已检测 ' + dialog.probes + ' 次，完成验证后会自动继续取流）');
-    scheduleCaptchaProbe(session);
+  }
+
+  // 浮层已关闭、但 115 又拦了一次时的后台重试：先只退避试探，不立刻甩一个新验证码给用户。
+  function scheduleAuthRetry(session, attempt = 0) {
+    if (!session || session.closed || !session.authBlocked) return;
+    clearTimeout(session.authTimer);
+    const delay = CAPTCHA_RETRY_BACKOFF_MS[Math.min(attempt, CAPTCHA_RETRY_BACKOFF_MS.length - 1)];
+    session.authRetries = attempt + 1;
+    session.roundMessage = '115 仍在拦截，正在降低请求频率重试（第 ' + (attempt + 1) + ' 次）';
+    session.authTimer = setTimeout(async () => {
+      session.authTimer = 0;
+      if (session.closed || !session.authBlocked) return;
+      const cleared = await captchaProbeOnce(session.captchaPickcode);
+      if (session.closed || !session.authBlocked) return;
+      if (cleared) { void resumeAfterAuth(session); return; }
+      // 退了三次仍不放行，才认为确实需要再验证一次（这时弹窗是必要的，不是死循环）。
+      if (attempt + 1 >= 3 && !(captchaDialog && captchaDialog.session)) {
+        openCaptchaOverlay(session, session.captchaPickcode || '', false);
+        return;
+      }
+      scheduleAuthRetry(session, attempt + 1);
+    }, delay);
   }
 
   // 911 触发时调用：打开/刷新验证浮层。pickcode 用于放行探测。
   function openCaptchaOverlay(session, pickcode = '', reloading = false) {
     if (!session || session.closed) return;
+    clearTimeout(session.authTimer);
+    session.authTimer = 0;
     const dialog = ensureCaptchaDialog();
     if (!dialog.layer.isConnected) shadow.append(dialog.layer);
     const target = String(pickcode || session.captchaPickcode || '').trim();
@@ -4458,15 +4599,13 @@
     const callbackName = captchaCallbackName();
     dialog.callbackName = callbackName;
     dialog.session = session;
-    dialog.probes = 0;
     dialog.loadedAt = Date.now();
     session.captchaOpen = true;
     registerCaptchaCallback(callbackName, () => {
-      // ① 115 验证页验证成功后的官方回调
+      // ① 115 验证页验证成功后的官方回调：只标记"已验证"，恢复交给统一流程。
       if (!captchaDialog || captchaDialog !== dialog || dialog.session !== session) return;
-      setCaptchaDialogStatus(dialog, '验证已通过，正在继续取流…');
-      closeCaptchaDialog();
-      if (!session.closed && session.authBlocked) void resumeAfterAuth(session);
+      if (session.closed || !session.authBlocked) return;
+      onCaptchaVerified(session, 'callback');
     });
     setCaptchaDialogStatus(dialog, reloading ? '正在重新加载验证码…' : '正在加载 115 验证页…');
     // 单格原生全屏/回退全屏时，浮层会被全屏元素盖住；先退回宫格，保证验证框点得到。
@@ -4475,8 +4614,8 @@
     dialog.layer.hidden = false;
     clearTimeout(dialog.timer);
     dialog.timer = 0;
-    // 打开就开探测：用户可能在别的标签页/手机上完成验证，这里同样能感知。
-    scheduleCaptchaProbe(session, 2500);
+    // 打开就盯着：用户可能在别的标签页/新窗口里验证完，退避探测会接住。
+    scheduleAuthRetry(session, 0);
   }
 
   function closeCaptchaDialog() {
@@ -4485,7 +4624,6 @@
     clearTimeout(dialog.timer);
     dialog.timer = 0;
     dialog.session = null;
-    dialog.probes = 0;
     unregisterCaptchaCallback(dialog.callbackName);
     dialog.callbackName = '';
     dialog.layer.hidden = true;
@@ -4494,18 +4632,59 @@
     if (active) active.captchaOpen = false;
   }
 
+  // 排查用：控制台执行 __115mvDiag()，会用"页面通道"和"后台通道"各探一次被拦的那条，
+  // 打印状态码/响应首行。前者通、后者 911，就说明拦截是按请求来源判定的（不是账号状态）。
+  function installAuthDiagnostics() {
+    const target = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    try {
+      target.__115mvDiag = async () => {
+        const session = active;
+        const pickcode = session && session.captchaPickcode;
+        if (!pickcode) {
+          console.warn('[115多画面] 当前没有受阻的视频，诊断无从下手（先让某个格子被 911 拦下）');
+          return null;
+        }
+        const url = 'https://115.com/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8';
+        const read = async (label, preferPage) => {
+          const started = performance.now();
+          try {
+            const result = await requestText(url, undefined, 8000, label, preferPage);
+            const head = String(result.text || '').replace(/^\uFEFF/, '').trim().slice(0, 80);
+            return { label, ok: head.startsWith('#EXTM3U'), ms: Math.round(performance.now() - started), head };
+          } catch (error) {
+            return {
+              label, ok: false, ms: Math.round(performance.now() - started),
+              status: error.httpStatus, message: String(error.message || error).slice(0, 120)
+            };
+          }
+        };
+        const page = await read('页面通道', true);
+        const gm = await read('后台通道', false);
+        if (typeof console.table === 'function') console.table([page, gm]);
+        console.log('[115多画面] 诊断结果', { page, gm });
+        return { page, gm };
+      };
+    } catch (_) { /* 沙箱不允许写页面 window 时忽略 */ }
+  }
+  installAuthDiagnostics();
+
   // 顶栏那颗"验证后继续取流"按钮：先探一次，放行了就直接恢复，
   // 没放行就把验证浮层重新拉出来，避免用户点了没反应。
   async function handleAuthResumeClick(session) {
     if (!session || session.closed || !session.authBlocked || session.resumeButton?.disabled) return;
+    // 405 是被拒绝取流、不是验证问题：不去弹验证码，直接把恢复流程走一遍。
     if (session.playlistRejected) { void resumeAfterAuth(session); return; }
     session.resumeButton.disabled = true;
     let cleared = false;
     try { cleared = await captchaProbeOnce(session.captchaPickcode); }
     finally { session.resumeButton.disabled = false; }
     if (session.closed) return;
-    if (cleared) void resumeAfterAuth(session);
-    else openCaptchaOverlay(session, session.captchaPickcode || '');
+    if (cleared) {
+      session.authVerifiedAt = Date.now();
+      void resumeAfterAuth(session);
+    } else {
+      openCaptchaOverlay(session, session.captchaPickcode || '');
+    }
   }
 
   async function tryPlay(session, cell) {
@@ -4734,7 +4913,8 @@
     session.abort.signal.addEventListener('abort', abortOnClose, { once: true });
     try {
       timingMark(cell, 't2');
-      const result = await requestText('https://115.com/api/video/m3u8/' + encodeURIComponent(item.pickcode) + '.m3u8', controller.signal);
+      // 走页面通道（带 Cookie），与 115 网页自身取流一致；被 911 拦下的概率低得多。
+      const result = await requestText('https://115.com/api/video/m3u8/' + encodeURIComponent(item.pickcode) + '.m3u8', controller.signal, 20000, '获取播放列表', true);
       if (session.closed || (!resumeProbe && session.authBlocked) || generation !== cell.generation || cell.item !== item) return;
       timingMark(cell, 't3');
       const source = chooseSource(result.text, result.url, cellTargetHeight(session, cell));
@@ -9551,6 +9731,9 @@
     if (session.focusSlotId) restoreFocusedCell(session, true);
     session.closed = true;
     session.fullDiskSource?.controller.abort();
+    clearTimeout(session.authTimer);
+    session.authTimer = 0;
+    session.authRecovering = false;
     closeCaptchaDialog();
     if (!fullDiskOverlay.hidden) closeExploreDialog();
     clearTimeout(session.toolbarHideTimer);
@@ -9607,6 +9790,8 @@
         batchId: 'b' + Date.now(), batchAt: Date.now(),
         failedCount: 0, failedPickcodes: new Set(), authBlocked: false, resumeButton: null,
         loadStaggerMs: CELL_LOAD_STAGGER_MS, captchaPickcode: '', captchaOpen: false,
+        authVerifiedAt: 0, authRounds: 0, captchaRounds: 0, authRetries: 0,
+        authRecovering: false, authTimer: 0,
         abort: new AbortController(), folderPaths: new Map(), closed: false, globalPaused: false,
         layoutCount: indexed.settings.layoutCount, layoutMode: indexed.settings.layoutMode || 'grid',
         standardLayoutCount: indexed.settings.layoutMode === 'grid' ? indexed.settings.layoutCount : 4,
