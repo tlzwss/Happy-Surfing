@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.42
+// @version      2.0.43
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2757,7 +2757,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.42';
+  const VERSION = '2.0.43';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2875,10 +2875,8 @@
     session.loadStaggerMs = Math.max(CELL_LOAD_STAGGER_MS, Math.round(current * 0.7));
   }
 
-  // 115 的 911 人机验证页（captchaapi.115.com/?ac=security_code）本身是可以被 iframe 嵌入的：
-  // 它验证成功后调用 top[cb]()，并在账号级解除临时保护。所以直接把这一页透传进播放器面板，
-  // 用户不用切到 115 网页、也不用关掉重开播放器。
-  const CAPTCHA_PAGE_ORIGIN = 'https://captchaapi.115.com/';
+  // 注意：这里曾经用 iframe 嵌 captchaapi.115.com 的验证页，2.0.43 已彻底删除。
+  // 那一页只解"网盘操作"的风控，对 m3u8 的 911 无效（用户实测点多少次都不通过）。
   // 验证通过 ≠ 立刻放行：115 解除的是账号级临时保护，请求速率限制还在。
   // 所以验证成功后先静置、再单请求试探，确认真放行才逐格恢复，不能一口气把 12 格全打出去。
   const CAPTCHA_PROBE_TIMEOUT_MS = 8000;
@@ -2894,7 +2892,7 @@
   //   但遇到 code 911 时不做任何自嵌验证，而是 GM_openInTab 打开 `https://115vod.com/?pickcode=`,
   //   让用户在官方播放站里验证，验证完"回来刷新页面"。它验证完是立即生效的，不存在 20 分钟冷却。
   //
-  // 所以：主路径改成"打开官方播放页验证"，嵌框只作参考；
+  // 所以：唯一路径是"打开官方播放页验证"，浮层里不再嵌任何验证框（2.0.43 已删）；
   // 同时把 2.0.41 那套分钟级静置收回来——既然验证是立即生效的，等 35 分钟纯属白等。
   const VOD_PLAY_ORIGIN = 'https://115vod.com/';
   function vodVerifyUrl(pickcode) {
@@ -4235,7 +4233,7 @@
       });
       setStatus(cell, playlistRejected
         ? waitingMessage
-        : '115 要求人机验证，验证窗口已弹出，点选验证码后会自动继续');
+        : '115 要求人机验证：点「打开官方播放页验证」→ 在那边完成 → 回来点「我已验证」');
       revealCellHeading(cell, 'programmatic');
       cell.quality.textContent = playlistRejected ? '取流已暂停' : '等待验证';
       // 只在第一次触发时弹窗：12 格同时被拦也只会开一个，避免连续抢焦点。
@@ -4248,7 +4246,7 @@
           scheduleAuthRetry(session);
         } else if (rounds < CAPTCHA_REOPEN_LIMIT) {
           session.captchaRounds = rounds + 1;
-          openCaptchaOverlay(session, session.captchaPickcode || '', false);
+          openCaptchaOverlay(session, session.captchaPickcode || '');
         } else {
           scheduleAuthRetry(session);
         }
@@ -4457,42 +4455,14 @@
     }
   }
 
-  // ── 911 人机验证：就地透传 + 限速恢复 ─────────────────────────────────────
-  // 115 的 911 是"账号级临时保护"：验证码解除的是这道保护，不解除请求速率限制。
-  // 所以验证通过后绝不能立刻把 12 格重新打出去——那会马上再被拦一次，
-  // 用户看到的现象就是"验证码明明输对了，却一个接一个地弹"。
-  // 这里的顺序固定为：验证通过 → 静置 → 单请求试探 → 不通过就退避重试 → 通过后逐格串行恢复。
+  // ── 911 人机验证：官方页验证 + 限速恢复 ───────────────────────────────────
+  // 结论（2.0.42/2.0.43，来自用户实测 + 115Master 源码）：
+  //   m3u8 的 911 属"视频播放(vod)"体系，只认在 115 官方播放页完成的验证；
+  //   captchaapi.115.com 那套只解"网盘操作"的风控，对它无效。
+  //   所以在浮层里嵌验证框是死路——用户输多少次都不通过，还白白多发请求。
+  // 现在的顺序固定为：打开官方播放页验证 → 用户点"我已验证" → 静置 6 秒
+  //   → 单请求试探 → 不通过则短退避重试 → 通过后逐格串行恢复。
   let captchaDialog = null;
-
-  function captchaCallbackName() {
-    return 'Close911Mv' + Date.now().toString(36) + Math.floor(Math.random() * 46656).toString(36);
-  }
-
-  function captchaPageUrl(callbackName) {
-    return CAPTCHA_PAGE_ORIGIN + '?ac=security_code&type=web&cb=' + encodeURIComponent(callbackName);
-  }
-
-  // 验证页在验证成功后会调 top[cb] 或 window.setting_win[cb]，所以回调必须挂在
-  // 真正的页面 window 上（油猴沙箱里就是 unsafeWindow）。
-  function registerCaptchaCallback(name, handler) {
-    const target = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-    for (const holder of [target, window]) {
-      try { holder[name] = handler; } catch (_) { /* 沙箱可能不允许写入页面 window */ }
-    }
-    // 验证页自己会 document.domain='115.com'；主页面同步设置后，跨子域的
-    // top[cb] 访问才不会被同源策略挡掉（主页 host 就是 115.com，等于没改）。
-    try {
-      if (/(^|\.)115\.com$/i.test(location.hostname)) target.document.domain = '115.com';
-    } catch (_) { /* 部分浏览器禁止改 document.domain，忽略即可，还有探测兜底 */ }
-  }
-
-  function unregisterCaptchaCallback(name) {
-    if (!name) return;
-    const target = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-    for (const holder of [target, window]) {
-      try { delete holder[name]; } catch (_) { /* 忽略 */ }
-    }
-  }
 
   function ensureCaptchaDialog() {
     if (captchaDialog) return captchaDialog;
@@ -4505,28 +4475,31 @@
     const card = element('div', 'captcha-card');
     // 标题带版本号：用户截图时我一眼就能确认跑的是哪一版，不用再猜“他到底升级了没有”。
     const title = element('h3', 'captcha-title', '115 要求人机验证 · v' + VERSION);
+    // 2.0.43：内嵌验证框整个删掉。
+    // 用户实测：浮层里嵌的 captchaapi 验证框点多少次都过不了，而"打开官方播放页"一次就过。
+    // 原因是两套体系——嵌框验的是网盘操作，m3u8 的 911 只认官方播放体系。
+    // 留着一个永远点不过的框，只会让人反复点、反复发请求，越点越锁。
     const hint = element('p', 'captcha-hint',
-      '重要：视频取流的风控，只有「在 115 官方播放页里完成验证」才解得掉。'
-      + '下面这个嵌进来的验证框属于网盘操作那一套，对它通常无效——'
-      + '所以请先点「🔓 打开官方播放页验证」，在打开的页面里点选汉字并点「确定」，'
-      + '回来后点「✅ 我已验证」。官方页里验证是立即生效的，不用等。');
-    const frameWrap = element('div', 'captcha-frame-wrap');
-    const frame = document.createElement('iframe');
-    frame.className = 'captcha-frame';
-    frame.setAttribute('title', '115 人机验证');
-    // 原来是 same-origin：captchaapi.115.com 相对 115.com 是跨源，Referer 会被整个丢掉。
-    // 顶层窗口里验证时 Referer 是正常发出的，这里必须保持一致，否则 115 可能按“来源可疑”处理。
-    frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-    frame.setAttribute('allow', 'clipboard-write');
-    frameWrap.append(frame);
+      '这一步必须去 115 官方播放页完成——本页不再放验证框（那套验证对视频取流无效，实测点多少次都不通过）。'
+      + '官方页里验证是立即生效的。');
+    const steps = element('ol', 'captcha-steps');
+    const li = (cls, text) => element('li', cls, text);
+    steps.append(
+      li('captcha-step', '点下面的「🔓 打开官方播放页验证」，它会自动打开本片的官方播放页。'),
+      li('captcha-step', '在新标签页里点选汉字 → 点「确定」。若那页要求登录，登录后重播一次这个视频即可。'),
+      li('captcha-step', '切回本页点「✅ 我已验证」——播放器静置 6 秒后逐格恢复画面。')
+    );
+    const urlLine = element('code', 'captcha-url', '');
+    urlLine.title = '点这里可以全选手动复制';
+    const urlHint = element('p', 'captcha-url-hint', '官方页地址（打不开时可手动复制到浏览器）：');
 
-    const status = element('p', 'captcha-status', '正在加载 115 验证页…');
+    const status = element('p', 'captcha-status', '等待验证…');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
 
     const actions = element('div', 'captcha-actions');
     const dialog = {
-      layer, frame, status, actions, callbackName: '',
+      layer, status, actions, urlLine, steps, vodUrl: '',
       session: null, timer: 0, loadedAt: 0, closing: false
     };
 
@@ -4541,16 +4514,12 @@
       actions.append(button);
       return button;
     };
-    dialog.reloadButton = addAction('🔄 重新验证', () => {
-      if (!dialog.session) return;
-      openCaptchaOverlay(dialog.session, dialog.session.captchaPickcode || '', true);
-    });
     // 2.0.42：不再只是"提示一句"，而是直接打开 115 官方播放站并带上本片 pickcode。
     // 这是同类脚本（115Master）验证过的唯一有效路径：m3u8 的 911 只认在官方播放体系里完成的验证。
     dialog.externalButton = addAction('🔓 打开官方播放页验证', () => {
       const session = dialog.session;
       if (!session || session.closed) return;
-      const url = vodVerifyUrl(session.captchaPickcode || '');
+      const url = dialog.vodUrl || vodVerifyUrl(session.captchaPickcode || '');
       let opened = false;
       try {
         if (typeof GM_openInTab === 'function') { GM_openInTab(url, { active: true, insert: true }); opened = true; }
@@ -4574,7 +4543,7 @@
       closeCaptchaDialog();
     });
 
-    card.append(title, hint, frameWrap, status, actions);
+    card.append(title, hint, steps, urlHint, urlLine, status, actions);
     layer.append(card);
     captchaDialog = dialog;
     return dialog;
@@ -4749,7 +4718,7 @@
       if (cleared) { void resumeAfterAuth(session); return; }
       // 退了三次仍不放行，才认为确实需要再验证一次（这时弹窗是必要的，不是死循环）。
       if (attempt + 1 >= 3 && !(captchaDialog && captchaDialog.session)) {
-        openCaptchaOverlay(session, session.captchaPickcode || '', false);
+        openCaptchaOverlay(session, session.captchaPickcode || '');
         return;
       }
       scheduleAuthRetry(session, attempt + 1);
@@ -4757,7 +4726,7 @@
   }
 
   // 911 触发时调用：打开/刷新验证浮层。pickcode 用于放行探测。
-  function openCaptchaOverlay(session, pickcode = '', reloading = false) {
+  function openCaptchaOverlay(session, pickcode = '') {
     if (!session || session.closed) return;
     clearTimeout(session.authTimer);
     session.authTimer = 0;
@@ -4769,22 +4738,14 @@
       const cell = session.cells.find(item => item && item.item && item.item.pickcode);
       session.captchaPickcode = cell ? String(cell.item.pickcode) : '';
     }
-    unregisterCaptchaCallback(dialog.callbackName);
-    const callbackName = captchaCallbackName();
-    dialog.callbackName = callbackName;
     dialog.session = session;
     dialog.loadedAt = Date.now();
     session.captchaOpen = true;
-    registerCaptchaCallback(callbackName, () => {
-      // ① 115 验证页验证成功后的官方回调：只标记"已验证"，恢复交给统一流程。
-      if (!captchaDialog || captchaDialog !== dialog || dialog.session !== session) return;
-      if (session.closed || !session.authBlocked) return;
-      onCaptchaVerified(session, 'callback');
-    });
-    setCaptchaDialogStatus(dialog, reloading ? '正在重新加载验证码…' : '正在加载 115 验证页…');
-    // 单格原生全屏/回退全屏时，浮层会被全屏元素盖住；先退回宫格，保证验证框点得到。
+    dialog.vodUrl = vodVerifyUrl(session.captchaPickcode || '');
+    setText(dialog.urlLine, dialog.vodUrl);
+    setCaptchaDialogStatus(dialog, '等待验证：点「🔓 打开官方播放页验证」→ 在打开的页面完成验证 → 回来点「✅ 我已验证」。');
+    // 单格原生全屏/回退全屏时，浮层会被全屏元素盖住；先退回宫格，保证按钮点得到。
     if (session.focusSlotId) restoreFocusedCell(session, true);
-    dialog.frame.src = captchaPageUrl(callbackName);
     dialog.layer.hidden = false;
     clearTimeout(dialog.timer);
     dialog.timer = 0;
@@ -4804,7 +4765,7 @@
       if (!session || session.closed || !session.authBlocked) return;
       if (!dialog || dialog.session !== session || dialog.layer.hidden) return;
       if (session.authVerifiedAt) return;
-      setCaptchaDialogStatus(dialog, '还没收到"验证成功"信号。若已点过验证框里的「确定」，请点下方「✅ 我已验证，继续取流」。');
+      setCaptchaDialogStatus(dialog, '还没收到"已验证"的确认。若你已在官方播放页提交验证，请点下面的「✅ 我已验证」。');
     }, 20000);
   }
 
@@ -4818,11 +4779,7 @@
     clearTimeout(dialog.timer);
     dialog.timer = 0;
     dialog.session = null;
-    unregisterCaptchaCallback(dialog.callbackName);
-    dialog.callbackName = '';
     dialog.layer.hidden = true;
-    // 断开验证页（它可能还挂着定时器/轮询），下次再打开会重新加载。
-    try { dialog.frame.src = 'about:blank'; } catch (_) { /* 忽略 */ }
     if (active) active.captchaOpen = false;
   }
 
@@ -10521,14 +10478,17 @@
     @keyframes authResumePulse {
       50% { box-shadow: 0 0 0 3px rgba(255, 203, 71, .55), 0 0 12px rgba(255, 203, 71, .35); }
     }
-    /* 911 人机验证透传浮层：把 115 官方验证页嵌进来，点完自动继续取流 */
+    /* 911 验证浮层：不再嵌验证框，只给官方播放页直达链接 + 验证后的确认入口 */
     .captcha-layer{pointer-events:auto;position:fixed;inset:0;z-index:200;display:flex;align-items:center;justify-content:center;padding:20px;background:rgba(4,7,12,.8)}
     .captcha-layer[hidden]{display:none!important}
     .captcha-card{display:flex;flex-direction:column;gap:10px;width:min(620px,100%);max-height:calc(100vh - 40px);overflow:auto;padding:14px 16px 16px;border:1px solid #3f74b0;border-radius:14px;background:linear-gradient(180deg,#101a26,#080d14);box-shadow:0 22px 60px rgba(0,0,0,.72),inset 0 0 0 1px rgba(90,150,220,.16)}
     .captcha-title{margin:0;font-size:16px;font-weight:800;color:#f2f7ff}
     .captcha-hint{margin:0;font-size:12px;line-height:1.6;color:#9fb2c9}
-    .captcha-frame-wrap{flex:0 0 auto;height:460px;max-height:calc(100vh - 250px);border:1px solid #223349;border-radius:10px;overflow:hidden;background:#fff}
-    .captcha-frame{display:block;width:100%;height:100%;border:0;background:#fff}
+    .captcha-steps{margin:0;padding:10px 12px 10px 30px;border:1px solid #223349;border-radius:10px;background:rgba(20,32,48,.72);font-size:12px;line-height:1.85;color:#cfdcec}
+    .captcha-step{margin:0;padding-left:2px}
+    .captcha-step::marker{color:#5b9cf8;font-weight:800}
+    .captcha-url-hint{margin:0;font-size:11px;color:#8ea3ba}
+    .captcha-url{display:block;padding:8px 10px;border:1px dashed #2f4b6b;border-radius:8px;background:#0d1723;color:#8fd0ff;font-size:11px;word-break:break-all;cursor:text;user-select:all}
     .captcha-status{margin:0;min-height:18px;font-size:12px;line-height:1.5;color:#8fb3dd}
     .captcha-actions{display:flex;flex-wrap:wrap;gap:8px}
     .captcha-button{flex:1 1 120px;padding:9px 12px;border:1px solid #2f5480;border-radius:9px;background:#132238;color:#d7e6fb;font:inherit;font-size:12px;font-weight:700;cursor:pointer}
