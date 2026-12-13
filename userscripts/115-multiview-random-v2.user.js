@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.43
+// @version      2.0.44
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2757,7 +2757,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.43';
+  const VERSION = '2.0.44';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2899,10 +2899,12 @@
     const code = String(pickcode || '').trim();
     return VOD_PLAY_ORIGIN + (code ? '?pickcode=' + encodeURIComponent(code) : '');
   }
-  // 官方页验证完立即放行（用户实测），所以只需几秒缓冲，不必分钟级。
-  // 退避表保留"不要连续撞"的纪律即可；若一直不通，说明验证没做对，等再久也没用。
-  const CAPTCHA_SETTLE_MS = 6000;
-  const CAPTCHA_RETRY_BACKOFF_MS = [15000, 30000, 60000, 120000];
+  // 2.0.44：静置归零。官方页验证在用户点「确定」的那一刻就生效（用户连测多次均立即放行），
+  // 所以"点我已验证 → 秒级恢复"。只留 800ms 让浮层把状态刷出来，不再是肉眼可感的等待。
+  const CAPTCHA_SETTLE_MS = 800;
+  // 退避只在"用户其实没验证成功"时才用得上，所以整体压到一分钟内，
+  // 让用户不至于盯着一个明明验证过了却还在等的进度条。
+  const CAPTCHA_RETRY_BACKOFF_MS = [4000, 8000, 15000, 30000];
   // 第 attempt 轮探测之前，累计已经静置了多久（给状态文案用，让"等了多久"可核对）。
   function captchaWaitedMs(attempt) {
     return CAPTCHA_SETTLE_MS +
@@ -2912,7 +2914,13 @@
   const CAPTCHA_REOPEN_LIMIT = 3;
   const CAPTCHA_REVERIFY_COOLDOWN_MS = 45000;
   // 恢复取流时相邻两格的最小间隔。
-  const AUTH_SERIAL_MIN_GAP_MS = 5000;   // 恢复取流的最小间隔：比“换片”保守得多
+  // 2.0.44：5 秒/格 = 12 格要等近 1 分钟，用户感受是"验证完了还半天不动"。
+  // 全局取流闸门 PLAYLIST_GAP_MS(1200ms) 已经在进程级串行，这里只要略高于它即可防撞；
+  // 再给个上限，避免 loadStaggerMs 被风控放大后把恢复拖成分钟级。
+  const AUTH_SERIAL_MIN_GAP_MS = 1500;
+  const AUTH_SERIAL_MAX_GAP_MS = 3000;
+  // 911 一触发就自动打开官方播放页；但连续多格被拦时不能连环开标签。
+  const CAPTCHA_AUTO_OPEN_COOLDOWN_MS = 90000;
   // Opt in from the browser console: localStorage.setItem('115-v2-timing', '1').
   // Timings contain no filenames, pickcodes, URLs, or account identifiers.
   const candidateTimings = new WeakMap();
@@ -4233,7 +4241,7 @@
       });
       setStatus(cell, playlistRejected
         ? waitingMessage
-        : '115 要求人机验证：点「打开官方播放页验证」→ 在那边完成 → 回来点「我已验证」');
+        : '115 要求人机验证：官方播放页已自动打开 → 在那边验证 → 回来点「我已验证」');
       revealCellHeading(cell, 'programmatic');
       cell.quality.textContent = playlistRejected ? '取流已暂停' : '等待验证';
       // 只在第一次触发时弹窗：12 格同时被拦也只会开一个，避免连续抢焦点。
@@ -4408,7 +4416,8 @@
 
   // 恢复取流的相邻间隔：被 115 拦过之后 session.loadStaggerMs 会变大，这里取它和下限的较大值。
   function authSerialGap(session) {
-    return Math.max(AUTH_SERIAL_MIN_GAP_MS, cellLoadStagger(session, 4));
+    // ×2 而不是 ×4，且封顶 3 秒：风控放大过的 loadStaggerMs 不该把恢复拖成分钟级。
+    return Math.max(AUTH_SERIAL_MIN_GAP_MS, Math.min(cellLoadStagger(session, 2), AUTH_SERIAL_MAX_GAP_MS));
   }
 
   async function resumeAfterAuth(session) {
@@ -4460,9 +4469,52 @@
   //   m3u8 的 911 属"视频播放(vod)"体系，只认在 115 官方播放页完成的验证；
   //   captchaapi.115.com 那套只解"网盘操作"的风控，对它无效。
   //   所以在浮层里嵌验证框是死路——用户输多少次都不通过，还白白多发请求。
-  // 现在的顺序固定为：打开官方播放页验证 → 用户点"我已验证" → 静置 6 秒
+  // 现在的顺序固定为：911 触发即自动打开官方播放页 → 用户在新标签验证 → 回来点"我已验证"
+  //   → 800ms 缓冲 → 单请求试探 → 放行就逐格恢复
   //   → 单请求试探 → 不通过则短退避重试 → 通过后逐格串行恢复。
   let captchaDialog = null;
+
+  // 打开 115 官方播放页（vod 体系）——m3u8 的 911 唯一有效的验证入口。
+  // 返回是否成功打开；auto=true 表示这是 911 触发时的自动打开（用户不需要先点按钮）。
+  function openVodVerifyTab(session, dialog, auto = false) {
+    if (!session || session.closed) return false;
+    const url = vodVerifyUrl(session.captchaPickcode || '');
+    let opened = false;
+    try {
+      if (typeof GM_openInTab === 'function') { GM_openInTab(url, { active: true, insert: true }); opened = true; }
+    } catch (_) { opened = false; }
+    if (!opened) {
+      try { window.open(url, '_blank', 'noopener'); opened = true; } catch (_) { opened = false; }
+    }
+    if (dialog && dialog.session === session) {
+      setCaptchaDialogStatus(dialog, opened
+        ? (auto
+          ? '已自动打开 115 官方播放页（新标签）。请切到那个标签验证 → 回来点「✅ 我已验证」，会立刻恢复。'
+          : '已打开 ' + url + '。在那里完成验证并点「确定」，然后回来点「✅ 我已验证」。')
+        : '没能自动打开窗口，请点下面的「🔓 重新打开官方播放页」，或手动复制上面的地址访问；验证完再点「✅ 我已验证」。');
+    }
+    session.roundMessage = opened
+      ? '请在已打开的官方播放页完成验证，回来点「✅ 我已验证」'
+      : '自动开窗被拦，请手动打开官方播放页验证';
+    updateRoundControls(session);
+    return opened;
+  }
+
+  // 911 一触发就把官方播放页开出来，省掉"先点按钮"这一步。
+  // 冷却 90 秒：12 格同时被拦时只开一个标签，不会瞬间刷出一排窗口。
+  function maybeAutoOpenVodVerify(session, dialog) {
+    if (!session || session.closed) return;
+    const now = Date.now();
+    const last = Number(session.authAutoOpenAt) || 0;
+    if (last && now - last < CAPTCHA_AUTO_OPEN_COOLDOWN_MS) {
+      if (dialog && dialog.session === session) {
+        setCaptchaDialogStatus(dialog,
+          '官方播放页刚才已自动打开过（' + dialog.vodUrl + '）。请切到那个标签验证 → 回来点「✅ 我已验证」。');
+      }
+      return;
+    }
+    if (openVodVerifyTab(session, dialog, true)) session.authAutoOpenAt = now;
+  }
 
   function ensureCaptchaDialog() {
     if (captchaDialog) return captchaDialog;
@@ -4485,9 +4537,9 @@
     const steps = element('ol', 'captcha-steps');
     const li = (cls, text) => element('li', cls, text);
     steps.append(
-      li('captcha-step', '点下面的「🔓 打开官方播放页验证」，它会自动打开本片的官方播放页。'),
+      li('captcha-step', '115 官方播放页已经替你自动打开了（新标签），直接切过去即可；被关掉了就点下面的「🔓 重新打开官方播放页」。'),
       li('captcha-step', '在新标签页里点选汉字 → 点「确定」。若那页要求登录，登录后重播一次这个视频即可。'),
-      li('captcha-step', '切回本页点「✅ 我已验证」——播放器静置 6 秒后逐格恢复画面。')
+      li('captcha-step', '切回本页点「✅ 我已验证」——不用等，播放器会立刻确认放行并逐格恢复。')
     );
     const urlLine = element('code', 'captcha-url', '');
     urlLine.title = '点这里可以全选手动复制';
@@ -4514,25 +4566,11 @@
       actions.append(button);
       return button;
     };
-    // 2.0.42：不再只是"提示一句"，而是直接打开 115 官方播放站并带上本片 pickcode。
-    // 这是同类脚本（115Master）验证过的唯一有效路径：m3u8 的 911 只认在官方播放体系里完成的验证。
-    dialog.externalButton = addAction('🔓 打开官方播放页验证', () => {
-      const session = dialog.session;
-      if (!session || session.closed) return;
-      const url = dialog.vodUrl || vodVerifyUrl(session.captchaPickcode || '');
-      let opened = false;
-      try {
-        if (typeof GM_openInTab === 'function') { GM_openInTab(url, { active: true, insert: true }); opened = true; }
-      } catch (_) { opened = false; }
-      if (!opened) {
-        try { window.open(url, '_blank', 'noopener'); opened = true; } catch (_) { opened = false; }
-      }
-      setCaptchaDialogStatus(dialog, opened
-        ? '已打开 ' + url + '。在那里完成验证并点「确定」，然后回来点下面的「✅ 我已验证」。'
-        : '没能自动打开窗口，请手动访问：' + url + '，验证完再回来点「✅ 我已验证」。');
-      if (session) session.roundMessage = '请在已打开的官方播放页完成验证，回来点「✅ 我已验证」';
-      updateRoundControls(session);
-    }, true);
+    // 主路径：911 一触发就由脚本自动打开官方播放页（见 openCaptchaOverlay），
+    // 所以这个按钮只作为"标签被关掉了/想再开一次"的手动入口。
+    dialog.externalButton = addAction('🔓 重新打开官方播放页', () => {
+      openVodVerifyTab(dialog.session, dialog, false);
+    });
     dialog.confirmButton = addAction('✅ 我已验证', () => {
       const session = dialog.session;
       if (!session) return;
@@ -4647,8 +4685,7 @@
     if (dialog && dialog.session === session) {
       setCaptchaDialogStatus(dialog, source === 'probe'
         ? '已检测到 115 放行，正在逐格恢复…'
-        : '验证已提交。' + formatWait(CAPTCHA_SETTLE_MS)
-          + '后逐格恢复取流（官方页里验证是立即生效的，这几秒只是缓冲，别反复点按钮）。');
+        : '正在确认放行状态，马上逐格恢复…');
     }
     void startAuthRecovery(session, source === 'probe' ? 0 : CAPTCHA_SETTLE_MS);
   }
@@ -4666,11 +4703,18 @@
         // 之后只做单请求试探，避免多打请求反而加重限速。
         let cleared;
         if (attempt === 0) {
-          const diag = await captchaChannelDiagnose(session.captchaPickcode);
-          // 结论钉在 session 上：后面每次刷新状态都带着它，不会像 2.0.37 那样
-          // 只在第 1 次出现、随后被"仍在拦截"盖掉（用户看到的就只剩结论的残片）。
-          if (diag) session.captchaDiag = diag;
-          cleared = diag ? diag.page.ok : false;
+          // 2.0.44：首轮只发 1 个请求（页面通道，与真实取流同一条路）。
+          // 以前首轮就做"双通道对比"= 2 个请求，其中一个还不带 Cookie、更容易被判程序化流量，
+          // 与"点完立刻恢复"的诉求相冲突。只有确认没放行时，才补诊断来解释原因。
+          const page = await captchaProbeDetail(session.captchaPickcode, true);
+          cleared = page.ok;
+          if (!cleared) {
+            const diag = await captchaChannelDiagnose(session.captchaPickcode);
+            // 结论钉在 session 上：后面每次刷新状态都带着它，不会像 2.0.37 那样
+            // 只在第 1 次出现、随后被"仍在拦截"盖掉（用户看到的就只剩结论的残片）。
+            if (diag) session.captchaDiag = diag;
+            cleared = diag ? diag.page.ok : false;
+          }
         } else {
           cleared = await captchaProbeOnce(session.captchaPickcode);
         }
@@ -4687,8 +4731,8 @@
         const text = next == null
           ? pinned + '已累计等待 ' + formatWait(captchaWaitedMs(attempt)) + ' 仍是 911。'
             + '再等下去也不会自己好：m3u8 的 911 只认"在官方播放体系里完成的验证"，'
-            + '跟等多久无关。请点「🔓 打开官方播放页验证」，在打开的页面里完成验证'
-            + '（那边是立即生效的），回来再点「✅ 我已验证」。'
+            + '跟等多久无关。请点「🔓 重新打开官方播放页」，在打开的页面里完成验证'
+            + '（确认出现绿色对勾再回来），然后点「✅ 我已验证」。'
             + '若那边也一直弹，请把画面格数降到 6 格再试。（v' + VERSION + '）'
           : pinned + '第 ' + (attempt + 1) + ' 轮仍是 911。已累计等 ' + formatWait(captchaWaitedMs(attempt))
             + '，再等 ' + formatWait(next) + ' 后重试（共 ' + (CAPTCHA_RETRY_BACKOFF_MS.length + 1)
@@ -4743,7 +4787,7 @@
     session.captchaOpen = true;
     dialog.vodUrl = vodVerifyUrl(session.captchaPickcode || '');
     setText(dialog.urlLine, dialog.vodUrl);
-    setCaptchaDialogStatus(dialog, '等待验证：点「🔓 打开官方播放页验证」→ 在打开的页面完成验证 → 回来点「✅ 我已验证」。');
+    setCaptchaDialogStatus(dialog, '正在打开 115 官方播放页…');
     // 单格原生全屏/回退全屏时，浮层会被全屏元素盖住；先退回宫格，保证按钮点得到。
     if (session.focusSlotId) restoreFocusedCell(session, true);
     dialog.layer.hidden = false;
@@ -4755,6 +4799,8 @@
     // "仍在拦截（已单请求试探 5 次）"——看起来像"验证无效"，其实一次都没提交过。
     // 现在只有真正的"已验证"信号（验证页回调 / 手动确认 / 新窗口）才允许发探测请求。
     scheduleVerifyWatchdog(session, dialog);
+    // 2.0.44：直接替用户把官方播放页开出来，不用先点按钮再切标签。
+    maybeAutoOpenVodVerify(session, dialog);
   }
 
   // 打开后只"提示"、不发请求：20 秒还没有任何验证成功信号，就提醒用户手动确认。
