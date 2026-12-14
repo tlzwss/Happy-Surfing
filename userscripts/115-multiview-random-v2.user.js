@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.46
+// @version      2.0.47
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -14,6 +14,7 @@
 // @grant        GM_openInTab
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_setClipboard
 // @noframes
 // @run-at       document-idle
 // @license      MIT
@@ -2760,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.46';
+  const VERSION = '2.0.47';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -2797,6 +2798,46 @@
     return uniq.slice(0, Number(limit) || 30);
   }
 
+  // 官方页上的极简看板：不是为了好看，是为了"就算回传失败，用户也能就地截图"。
+  // 只显示前 3 条，点一下展开全部；不拦截播放器任何事件。
+  function renderVodHud(payload) {
+    try {
+      if (!payload) return;
+      let box = document.getElementById('mv-vod-hud');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'mv-vod-hud';
+        box.style.cssText = 'position:fixed;z-index:2147483647;right:10px;top:10px;max-width:42vw;' +
+          'max-height:38vh;overflow:auto;padding:8px 10px;border:1px solid #2f4b6b;border-radius:8px;' +
+          'background:rgba(10,18,28,.93);color:#a9c8e8;font:11px/1.55 ui-monospace,Consolas,monospace;' +
+          'white-space:pre-wrap;word-break:break-all;user-select:text;cursor:pointer;' +
+          'box-shadow:0 6px 20px rgba(0,0,0,.55)';
+        box.title = '点一下可展开/收起全部抓取结果';
+        box.addEventListener('click', () => {
+          box.dataset.open = box.dataset.open === '1' ? '0' : '1';
+          renderVodHud(box.__payload);
+        });
+        (document.body || document.documentElement).appendChild(box);
+      }
+      box.__payload = payload;
+      const res = Array.isArray(payload.resources) ? payload.resources : [];
+      const probe = Array.isArray(payload.probe) ? payload.probe : [];
+      const open = box.dataset.open === '1';
+      const lines = ['[115多画面 v' + VERSION + '] 官方页抓取 · ' + res.length + ' 条'];
+      if (!res.length) {
+        lines.push('还没抓到取流请求，点一下播放、播几秒');
+      } else {
+        (open ? res : res.slice(0, 3)).forEach((row, i) => lines.push((i + 1) + '. ' + row.url));
+        if (!open && res.length > 3) lines.push('…点我展开全部（共 ' + res.length + ' 条）');
+      }
+      probe.forEach(row => {
+        const ok = /^#EXTM3U/.test(String(row.head || ''));
+        lines.push((ok ? '✅ 同源通  ' : '❌ ' + (row.status || 'ERR') + '  ') + row.url);
+      });
+      box.textContent = lines.join('\n');
+    } catch (_) { /* 忽略 */ }
+  }
+
   function installVodCapture() {
     let pickcode = '';
     try { pickcode = new URL(location.href).searchParams.get('pickcode') || ''; } catch (_) { /* 忽略 */ }
@@ -2810,6 +2851,7 @@
         probe: probe || null
       };
       try { GM_setValue(VOD_CAPTURE_KEY, payload); } catch (_) { /* 忽略 */ }
+      renderVodHud(payload);
       try { console.log('[115多画面 ' + VERSION + ' 官方页抓取]', payload); } catch (_) { /* 忽略 */ }
       return payload;
     };
@@ -4988,6 +5030,12 @@
         lines.push('  ' + (i + 1) + '. ' + row.url);
       });
       if (res.length > 10) lines.push('  …共 ' + res.length + ' 条');
+      try {
+        const first = new URL(res[0].url);
+        lines.push('  → 域: ' + first.origin + (first.search
+          ? ' · 带查询参数 ' + first.search.slice(0, 90)
+          : ' · 无查询参数（裸路径）'));
+      } catch (_) { /* 忽略 */ }
     }
     const probe = Array.isArray(payload.probe) ? payload.probe : [];
     if (probe.length) {
@@ -5007,8 +5055,35 @@
     if (dialog.diagPre.textContent !== text) dialog.diagPre.textContent = text;
   }
 
-  // 一键诊断：同一条被拦的 m3u8，换 5 种方式各打一次，把"哪种能过"直接摆在浮层上。
-  // 靠猜已经猜了 8 轮，这次让 115 自己回答：是 UA 不对、Referer 不对、域不对，还是账号级风控。
+  function streamVerdict(row) {
+    if (!row) return '❌ 无结果';
+    if (row.ok) return '✅ 通（拿到 m3u8）';
+    if (Number(row.status) === 403) return '⛔ 403 被拒（连业务层都没进）';
+    if (row.code != null) return '❌ code ' + row.code + (Number(row.code) === 911 ? '（风控）' : '');
+    if (/HTML/.test(String(row.head || ''))) return '❌ 200 但返回 HTML（无此路径）';
+    if (row.error) return '❌ ' + row.error;
+    return '❌ HTTP ' + (row.status || '-');
+  }
+
+  function streamConclusion(main, capture) {
+    if (main && main.ok) return '结论：本页通道能取到 m3u8 —— 逐格恢复即可，问题已经不存在。';
+    if (main && Number(main.status) === 403) {
+      return '结论：本页通道也是 403 —— 浏览器在本页发出的取流请求被直接拒绝。'
+        + '这指向"115 现在按请求来源页签发播放地址"，裸 m3u8 路径已不再对播放器之外的页面开放。'
+        + '改法只能照官方页的方式换链；先看上面它请求了什么。';
+    }
+    if (main && Number(main.code) === 911) {
+      const n = capture && Array.isArray(capture.resources) ? capture.resources.length : 0;
+      return '结论：本页通道 911（风控）。' + (n
+        ? '上面是官方页自己请求的 ' + n + ' 条地址 —— 按它改，回到"验证完就能播"。'
+        : '官方页还没抓到请求，去那边播几秒再来。');
+    }
+    return '结论：本页通道没拿到 m3u8，也没出现 911 —— 以上面官方页的真实请求为准。';
+  }
+
+  // 一键诊断（2.0.47）：只做两件必要的事，并把官方页抓到的原始证据放在最前面。
+  // 依据 2.0.46 实测：油猴后台通道一律 403（压根没有登录态），再拿它测 UA/Referer 只是白打请求、
+  // 既拖慢诊断又多占风控额度 —— 所以整条 GM 通道从诊断里删除，只留唯一带登录态的页面通道。
   async function runStreamDiagnostics(session, dialog) {
     if (!session || session.closed) return null;
     const pickcode = session.captchaPickcode;
@@ -5016,62 +5091,34 @@
       if (dialog) setCaptchaDialogStatus(dialog, '当前没有待验证的 pickcode —— 先让某一格被 911 拦一次再诊断。');
       return null;
     }
-    const main = m3u8StreamUrl(pickcode);
-    const vod = m3u8StreamUrl(pickcode, 'https://115vod.com');
-    // 115Browser 的 UA 形状就是"Chrome UA + 末尾 115Browser/x"。
-    // 若 ③ 与 ② 结果完全一致，说明这个头被浏览器/油猴忽略了，不能据此排除 UA 因素。
-    const ua115 = navigator.userAgent.replace(/\s+$/, '') + ' 115Browser/27.0.5.7';
-    const cases = [
-      ['① 页面通道 115.com', 'page', main, {}],
-      ['② 后台通道 115.com', 'gm', main, {}],
-      ['③ 后台 + 115Browser UA', 'gm', main, { ua: ua115 }],
-      ['④ 后台 + 显式 Referer', 'gm', main, { referer: 'https://115.com/' }],
-      ['⑤ 后台 vod.115vod.com', 'gm', vod, {}]
-    ];
+    const capture = vodCapturePayload();
     const lines = ['诊断 pickcode: ' + pickcode, ''];
-    const rows = [];
-    for (let i = 0; i < cases.length; i++) {
-      const [label, kind, url, opts] = cases[i];
-      if (dialog && dialog.session === session) {
-        setCaptchaDialogStatus(dialog, '诊断中（' + (i + 1) + '/' + cases.length + '）：' + label);
-        renderDiag(dialog, lines.join('\n'));
-      }
-      const row = await probeRaw(url, kind, opts);
-      rows.push({ label, ...row });
-      const verdict = row.ok ? '✅ 通'
-        : Number(row.status) === 403 ? '⛔ 403 通道被拒（非风控）'
-          : row.code != null ? '❌ code ' + row.code
-            : /HTML/.test(String(row.head || '')) ? '❌ 200 但返回 HTML（该路径不存在）'
-              : row.error ? '❌ ' + row.error
-                : '❌ HTTP ' + (row.status || '-');
-      lines.push(label + '  ' + verdict + '  [' + (row.status || '-') + ' · ' + row.ms + 'ms]');
-      lines.push('    ' + (row.head || '（响应体为空）'));
-      if (i < cases.length - 1) {
-        lines.push('');
-        await sleep(900);
-      }
-      if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
-    }
-    const pass = rows.filter(r => r.ok).map(r => r.label.split(' ')[0]);
-    const has911 = rows.some(r => Number(r.code) === 911);
-    const allChannel = !pass.length && rows.every(r =>
-      Number(r.status) === 403 || /HTML/.test(String(r.head || '')));
-    const verdict = pass.length
-      ? '结论：' + pass.join('、') + ' 能取到 m3u8 —— 取流直接改走这一条。'
-      : allChannel
-        ? '结论：5 条全部在通道层被拒（403 / 该路径不存在），没有任何一条出现 911 —— '
-          + '这不是账号风控，是"裸 m3u8 接口不再对第三方签发地址"。看下面官方页抓到的真实地址。'
-        : has911
-          ? '结论：出现了 911（风控），但官方页同域能正常播放 —— 差别在凭据/换链方式，不在等待时间。'
-          : '结论：没拿到 m3u8，也没出现 911 —— 先看下面官方页抓到的真实地址。';
-    lines.push('', verdict, '');
-    lines.push(...vodCaptureLines(vodCapturePayload()));
+    // ① 官方页自己的证据置顶：这是唯一"不用推断"的东西。
+    lines.push(...vodCaptureLines(capture), '');
     if (dialog && dialog.session === session) {
       renderDiag(dialog, lines.join('\n'));
-      setCaptchaDialogStatus(dialog, verdict + ' 结果已贴在下方，可直接截图。');
+      setCaptchaDialogStatus(dialog, '正在用本页通道试取一次…');
     }
+    await sleep(600);
+    // ② 本页通道：与真实取流同一条路，也是唯一带登录态的通道。
+    const main = await probeRaw(m3u8StreamUrl(pickcode), 'page', {});
+    const rows = [{ label: '① 本页通道 115.com', ...main }];
+    lines.push('① 本页通道 115.com  ' + streamVerdict(main) + '  [' + (main.status || '-') + ' · ' + main.ms + 'ms]');
+    lines.push('    ' + (main.head || '（响应体为空）'));
+    if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
+    // ③ 结论：只讲能确定的事，不硬凑。
+    const verdict = streamConclusion(main, capture);
+    lines.push('', verdict);
+    if (dialog && dialog.session === session) {
+      renderDiag(dialog, lines.join('\n'));
+      setCaptchaDialogStatus(dialog, '诊断完成，完整结果已复制到剪贴板 —— 直接粘贴发我就行。');
+    }
+    // 浮层里永远看不全，剪贴板才是完整的：省掉"截长图"的来回。
+    try {
+      if (typeof GM_setClipboard === 'function') GM_setClipboard(lines.join('\n'), 'text');
+    } catch (_) { /* 忽略 */ }
     session.captchaDiagRows = rows;
-    try { console.log('[115多画面] 取流诊断', rows); } catch (_) { /* 忽略 */ }
+    try { console.log('[115多画面] 取流诊断\n' + lines.join('\n')); } catch (_) { /* 忽略 */ }
     return rows;
   }
 
