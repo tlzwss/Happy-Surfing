@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.45
+// @version      2.0.46
 // @match        https://115.com/*
+// @match        https://115vod.com/*
 // @connect      webapi.115.com
 // @connect      115.com
 // @connect      115vod.com
@@ -11,6 +12,8 @@
 // @connect      raw.githubusercontent.com
 // @grant        GM_xmlhttpRequest
 // @grant        GM_openInTab
+// @grant        GM_setValue
+// @grant        GM_getValue
 // @noframes
 // @run-at       document-idle
 // @license      MIT
@@ -2757,7 +2760,83 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.45';
+  const VERSION = '2.0.46';
+  // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
+  // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
+  // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
+  // 已经猜了 9 轮（并发、Cookie、节奏、入口、UA、Referer、域），全部落空。
+  // 所以这里不再推断：用浏览器自己的资源时间线，把官方页发过的取流请求原样录下来，
+  // 回主页面并排显示。有没有签名、走的哪个域、请求哪条接口——一眼可见。
+  const VOD_CAPTURE_KEY = 'mv_vod_stream_capture_v1';
+
+  // 只读浏览器已经记录过的资源（performance timeline）：不 hook、不改 run-at，
+  // 官方页只要播过，这里就一定有。取 URL / 耗时 / 传输字节，都是浏览器自己报的。
+  function captureStreamUrls(limit) {
+    const rows = [];
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (const e of entries) {
+        const name = String((e && e.name) || '');
+        if (!name) continue;
+        if (!/\.m3u8(\?|$)|api\/video|downurl|video\/play|\/play\?|pickcode=/i.test(name)) continue;
+        rows.push({
+          url: name,
+          initiator: String((e && e.initiatorType) || ''),
+          ms: Math.round(Number(e && e.duration) || 0),
+          bytes: Number(e && e.transferSize) || 0
+        });
+      }
+    } catch (_) { /* 忽略 */ }
+    const seen = new Set();
+    const uniq = [];
+    for (const row of rows) {
+      if (seen.has(row.url)) continue;
+      seen.add(row.url);
+      uniq.push(row);
+    }
+    return uniq.slice(0, Number(limit) || 30);
+  }
+
+  function installVodCapture() {
+    let pickcode = '';
+    try { pickcode = new URL(location.href).searchParams.get('pickcode') || ''; } catch (_) { /* 忽略 */ }
+    const write = probe => {
+      const payload = {
+        at: Date.now(),
+        host: location.hostname,
+        pickcode,
+        ua: navigator.userAgent,
+        resources: captureStreamUrls(30),
+        probe: probe || null
+      };
+      try { GM_setValue(VOD_CAPTURE_KEY, payload); } catch (_) { /* 忽略 */ }
+      try { console.log('[115多画面 ' + VERSION + ' 官方页抓取]', payload); } catch (_) { /* 忽略 */ }
+      return payload;
+    };
+    write(null);
+    // 官方页是 SPA，播放请求会晚到；分几个时间点重抓，取并集。
+    [1500, 4000, 9000, 16000, 26000].forEach(ms => setTimeout(() => write(null), ms));
+    // 同源试取：在"刚刚验证通过"的上下文里发一次裸地址。
+    // 能通 → 说明差的是域/上下文；仍 911 → 说明这个接口本身不再对第三方签发地址。
+    if (!pickcode) return;
+    const tries = [
+      location.origin + '/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8',
+      location.origin + '/api/video/m3u8/?pickcode=' + encodeURIComponent(pickcode)
+    ];
+    setTimeout(() => {
+      Promise.all(tries.map(url => fetch(url, { credentials: 'include', cache: 'no-store' })
+        .then(r => r.text().then(text => ({ url, status: r.status, head: String(text || '').slice(0, 160) })))
+        .catch(err => ({ url, status: 0, head: 'ERR ' + String((err && err.message) || err) }))
+      )).then(rows => write(rows));
+    }, 6000);
+  }
+
+  // 本条脚本只在 115.com 主站做多画面；在官方播放页只装抓取器就退出。
+  if (!/(^|\.)115\.com$/i.test(location.hostname)) {
+    try { installVodCapture(); } catch (_) { /* 忽略 */ }
+    return;
+  }
+
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -4545,7 +4624,7 @@
     if (dialog && dialog.session === session) {
       setCaptchaDialogStatus(dialog, opened
         ? (auto
-          ? '已自动打开 115 官方播放页（新标签）。请切到那个标签验证 → 回来点「✅ 我已验证」，会立刻恢复。'
+          ? '已自动打开 115 官方播放页（新标签）。请切过去：点选汉字 → 确定 → 让它播几秒（有画面即可）→ 回来点「✅ 我已验证」。'
           : '已打开 ' + url + '。在那里完成验证并点「确定」，然后回来点「✅ 我已验证」。')
         : '没能自动打开窗口，请点下面的「🔓 重新打开官方播放页」，或手动复制上面的地址访问；验证完再点「✅ 我已验证」。');
     }
@@ -4594,7 +4673,7 @@
     const li = (cls, text) => element('li', cls, text);
     steps.append(
       li('captcha-step', '115 官方播放页已经替你自动打开了（新标签），直接切过去即可；被关掉了就点下面的「🔓 重新打开官方播放页」。'),
-      li('captcha-step', '在新标签页里点选汉字 → 点「确定」。若那页要求登录，登录后重播一次这个视频即可。'),
+      li('captcha-step', '在新标签页里点选汉字 → 点「确定」，再让它实际播几秒（有画面就行）。若那页要求登录，登录后重播一次这个视频即可。'),
       li('captcha-step', '切回本页点「✅ 我已验证」——不用等，播放器会立刻确认放行并逐格恢复。')
     );
     const urlLine = element('code', 'captcha-url', '');
@@ -4845,7 +4924,7 @@
     session.captchaOpen = true;
     dialog.vodUrl = vodVerifyUrl(session.captchaPickcode || '');
     setText(dialog.urlLine, dialog.vodUrl);
-    setCaptchaDialogStatus(dialog, '正在打开 115 官方播放页…');
+    setCaptchaDialogStatus(dialog, '正在打开 115 官方播放页…（切过去让它播几秒，它会自动记录真实取流地址）');
     // 单格原生全屏/回退全屏时，浮层会被全屏元素盖住；先退回宫格，保证按钮点得到。
     if (session.focusSlotId) restoreFocusedCell(session, true);
     dialog.layer.hidden = false;
@@ -4887,6 +4966,41 @@
     if (active) active.captchaOpen = false;
   }
 
+  // 官方页抓回来的原始证据（GM 存储在跨域之间共享，主站可以直接读）。
+  function vodCapturePayload() {
+    try {
+      const saved = typeof GM_getValue === 'function' ? GM_getValue(VOD_CAPTURE_KEY, null) : null;
+      return saved && typeof saved === 'object' && saved.at ? saved : null;
+    } catch (_) { return null; }
+  }
+
+  function vodCaptureLines(payload) {
+    if (!payload) return ['官方页抓取：还没收到数据（打开官方播放页、播几秒再说）'];
+    const lines = [];
+    const ago = Math.max(0, Math.round((Date.now() - Number(payload.at || 0)) / 1000));
+    lines.push('官方页抓取（' + payload.host + (payload.pickcode ? ' · ' + payload.pickcode : '') +
+      ' · ' + ago + ' 秒前）');
+    const res = Array.isArray(payload.resources) ? payload.resources : [];
+    if (!res.length) {
+      lines.push('  官方页里还没有取流请求 —— 在那边点开始播放、播几秒再回来');
+    } else {
+      res.slice(0, 10).forEach((row, i) => {
+        lines.push('  ' + (i + 1) + '. ' + row.url);
+      });
+      if (res.length > 10) lines.push('  …共 ' + res.length + ' 条');
+    }
+    const probe = Array.isArray(payload.probe) ? payload.probe : [];
+    if (probe.length) {
+      lines.push('  官方页内同源试取（在那个上下文里发裸地址）：');
+      probe.forEach(row => {
+        const ok = /^#EXTM3U/.test(String(row.head || ''));
+        lines.push('    ' + (ok ? '✅ 通' : '❌ ' + (row.status || 'ERR')) + '  ' + row.url);
+        lines.push('       ' + String(row.head || '（空）').replace(/\s+/g, ' ').slice(0, 150));
+      });
+    }
+    return lines;
+  }
+
   function renderDiag(dialog, text) {
     if (!dialog || !dialog.diagPre) return;
     dialog.diagPre.hidden = false;
@@ -4924,7 +5038,12 @@
       }
       const row = await probeRaw(url, kind, opts);
       rows.push({ label, ...row });
-      const verdict = row.ok ? '✅ 通' : '❌ ' + (row.error ? row.error : (row.code != null ? 'code ' + row.code : 'HTTP ' + (row.status || '-')));
+      const verdict = row.ok ? '✅ 通'
+        : Number(row.status) === 403 ? '⛔ 403 通道被拒（非风控）'
+          : row.code != null ? '❌ code ' + row.code
+            : /HTML/.test(String(row.head || '')) ? '❌ 200 但返回 HTML（该路径不存在）'
+              : row.error ? '❌ ' + row.error
+                : '❌ HTTP ' + (row.status || '-');
       lines.push(label + '  ' + verdict + '  [' + (row.status || '-') + ' · ' + row.ms + 'ms]');
       lines.push('    ' + (row.head || '（响应体为空）'));
       if (i < cases.length - 1) {
@@ -4934,10 +5053,19 @@
       if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
     }
     const pass = rows.filter(r => r.ok).map(r => r.label.split(' ')[0]);
+    const has911 = rows.some(r => Number(r.code) === 911);
+    const allChannel = !pass.length && rows.every(r =>
+      Number(r.status) === 403 || /HTML/.test(String(r.head || '')));
     const verdict = pass.length
-      ? '结论：' + pass.join('、') + ' 能取到 m3u8 —— 问题在通道/请求头，不在账号。'
-      : '结论：5 条全被拦 —— 账号级或该 pickcode 级风控（需等冷却或换账号）。';
-    lines.push('', verdict);
+      ? '结论：' + pass.join('、') + ' 能取到 m3u8 —— 取流直接改走这一条。'
+      : allChannel
+        ? '结论：5 条全部在通道层被拒（403 / 该路径不存在），没有任何一条出现 911 —— '
+          + '这不是账号风控，是"裸 m3u8 接口不再对第三方签发地址"。看下面官方页抓到的真实地址。'
+        : has911
+          ? '结论：出现了 911（风控），但官方页同域能正常播放 —— 差别在凭据/换链方式，不在等待时间。'
+          : '结论：没拿到 m3u8，也没出现 911 —— 先看下面官方页抓到的真实地址。';
+    lines.push('', verdict, '');
+    lines.push(...vodCaptureLines(vodCapturePayload()));
     if (dialog && dialog.session === session) {
       renderDiag(dialog, lines.join('\n'));
       setCaptchaDialogStatus(dialog, verdict + ' 结果已贴在下方，可直接截图。');

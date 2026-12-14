@@ -1,8 +1,9 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.45
+// @version      2.0.46
 // @match        https://115.com/*
+// @match        https://115vod.com/*
 // @connect      webapi.115.com
 // @connect      115.com
 // @connect      115vod.com
@@ -11,6 +12,8 @@
 // @connect      raw.githubusercontent.com
 // @grant        GM_xmlhttpRequest
 // @grant        GM_openInTab
+// @grant        GM_setValue
+// @grant        GM_getValue
 // @noframes
 // @run-at       document-idle
 // @license      MIT
