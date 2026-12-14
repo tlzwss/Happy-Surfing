@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.44
+// @version      2.0.45
 // @match        https://115.com/*
 // @connect      webapi.115.com
 // @connect      115.com
@@ -2757,7 +2757,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.44';
+  const VERSION = '2.0.45';
   // ==== 更新通道（改这三行即可切到你自己的仓库）====
   const SCRIPT_REPO_OWNER = 'tlzwss';
   const SCRIPT_REPO_NAME = 'Happy-Surfing';
@@ -2899,6 +2899,62 @@
     const code = String(pickcode || '').trim();
     return VOD_PLAY_ORIGIN + (code ? '?pickcode=' + encodeURIComponent(code) : '');
   }
+  // 取流地址只有一个来源：以前散在 3 处硬编码，改一处漏两处，
+  // 现在连"换域试"都能一行完成（115.com 与 115vod.com 是两套风控）。
+  function m3u8StreamUrl(pickcode, origin = 'https://115.com') {
+    const code = String(pickcode || '').trim();
+    if (!code) return '';
+    return String(origin).replace(/\/$/, '') + '/api/video/m3u8/' + encodeURIComponent(code) + '.m3u8';
+  }
+
+  // 把响应体识别成三种：真 m3u8 / 115 的 JSON 报错 / 其它（多半是 SPA 首页 HTML）。
+  // 911 的 error 文案是 115 自己说的话，必须原样留着——它比任何推断都准。
+  function peekStreamBody(text) {
+    const body = String(text == null ? '' : text).replace(/^\uFEFF/, '').trim();
+    if (/^#EXTM3U/.test(body)) return { ok: true, code: null, head: body.split('\n')[0].slice(0, 60) };
+    let code = null, msg = '';
+    try {
+      const data = JSON.parse(body);
+      code = data.code ?? data.errno ?? data.errNo ?? null;
+      msg = String(data.error || data.msg || data.message || '');
+    } catch (_) { /* 不是 JSON */ }
+    if (!msg && /^</.test(body)) msg = 'HTML 页面（不是 m3u8，路径可能不存在）';
+    return { ok: false, code, head: (msg || body.slice(0, 120)).replace(/\s+/g, ' ').slice(0, 160) };
+  }
+
+  // 诊断专用：发一次 GET，把状态码和响应原文原样带回，永不抛异常。
+  // 只有 GM 通道能改 UA/Referer（浏览器禁止脚本设置这两个头），所以"换 UA"只能用它试。
+  function probeRaw(url, kind = 'page', opts = {}) {
+    let target = url;
+    try { target = trustedUrl(url); } catch (_) { /* 原样用 */ }
+    const started = performance.now();
+    const wrap = (status, text, error) => {
+      const peek = peekStreamBody(text);
+      return {
+        kind, status: Number(status) || 0, ok: peek.ok, code: peek.code,
+        head: peek.head, error: error || '', ms: Math.round(performance.now() - started)
+      };
+    };
+    if (kind === 'gm' && typeof GM_xmlhttpRequest === 'function') {
+      return new Promise(resolve => {
+        const headers = { Referer: opts.referer || 'https://115.com/' };
+        if (opts.ua) headers['User-Agent'] = opts.ua;
+        try {
+          GM_xmlhttpRequest({
+            method: 'GET', url: target, timeout: 10000, responseType: 'text', headers,
+            onload: r => resolve(wrap(r.status, r.responseText, '')),
+            onerror: () => resolve(wrap(0, '', '网络错误 / 被 CORS 或油猴授权拦下')),
+            ontimeout: () => resolve(wrap(0, '', '超时 10 秒')),
+            onabort: () => resolve(wrap(0, '', '已取消'))
+          });
+        } catch (error) { resolve(wrap(0, '', String(error && error.message || error))); }
+      });
+    }
+    return fetch(target, { credentials: 'include', cache: 'no-store', redirect: 'follow' })
+      .then(r => r.text().then(t => wrap(r.status, t, '')))
+      .catch(e => wrap(0, '', String(e && e.message || e)));
+  }
+
   // 2.0.44：静置归零。官方页验证在用户点「确定」的那一刻就生效（用户连测多次均立即放行），
   // 所以"点我已验证 → 秒级恢复"。只留 800ms 让浮层把状态刷出来，不再是肉眼可感的等待。
   const CAPTCHA_SETTLE_MS = 800;
@@ -4544,6 +4600,8 @@
     const urlLine = element('code', 'captcha-url', '');
     urlLine.title = '点这里可以全选手动复制';
     const urlHint = element('p', 'captcha-url-hint', '官方页地址（打不开时可手动复制到浏览器）：');
+    const diagPre = element('pre', 'captcha-diag', '');
+    diagPre.hidden = true;
 
     const status = element('p', 'captcha-status', '等待验证…');
     status.setAttribute('role', 'status');
@@ -4551,7 +4609,7 @@
 
     const actions = element('div', 'captcha-actions');
     const dialog = {
-      layer, status, actions, urlLine, steps, vodUrl: '',
+      layer, status, actions, urlLine, steps, diagPre, vodUrl: '',
       session: null, timer: 0, loadedAt: 0, closing: false
     };
 
@@ -4577,11 +4635,15 @@
       // 用户手动确认：不直接恢复，仍然走"静置→单请求试探"，否则又是一次并发冲击。
       onCaptchaVerified(session, 'manual');
     }, true);
+    // 一键诊断：把"到底卡在哪一层"交给 115 自己回答，而不是让用户反复试。
+    dialog.diagButton = addAction('🔍 诊断', () => {
+      void runStreamDiagnostics(dialog.session, dialog);
+    });
     dialog.laterButton = addAction('稍后处理', () => {
       closeCaptchaDialog();
     });
 
-    card.append(title, hint, steps, urlHint, urlLine, status, actions);
+    card.append(title, hint, steps, urlHint, urlLine, status, diagPre, actions);
     layer.append(card);
     captchaDialog = dialog;
     return dialog;
@@ -4602,21 +4664,16 @@
     try {
       // 探测必须与被拦后的取流走同一条通道，否则"探测放行"并不代表真能播。
       const result = await requestText(
-        'https://115.com/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8',
+        m3u8StreamUrl(pickcode),
         undefined, CAPTCHA_PROBE_TIMEOUT_MS, '验证探测', preferPage
       );
-      const text = String(result && result.text || '').replace(/^\uFEFF/, '').trim();
-      if (/^#EXTM3U/.test(text)) return { ok: true, status: 200, code: null, note: '' };
-      // HTTP 200 但不是 m3u8：115 用 JSON 报错，911=要人机验证，其它码=业务错误
-      let code = null, msg = '';
-      try {
-        const data = JSON.parse(text);
-        code = data.code ?? data.errno ?? data.errNo ?? null;
-        msg = String(data.error || data.msg || data.message || '');
-      } catch (_) { msg = text.slice(0, 40); }
+      // HTTP 200 但不是 m3u8：115 用 JSON 报错，911=要人机验证，其它码=业务错误。
+      // 911 的 error 文案原样保留 80 字——那是 115 自己给的原因，比任何推断都可靠。
+      const peek = peekStreamBody(result && result.text);
+      if (peek.ok) return { ok: true, status: 200, code: null, note: '' };
       return {
-        ok: false, status: 200, code,
-        note: (code != null ? 'code ' + code : '非 m3u8') + (msg ? ' ' + msg.slice(0, 24) : '')
+        ok: false, status: 200, code: peek.code,
+        note: (peek.code != null ? 'code ' + peek.code : '非 m3u8') + (peek.head ? ' ' + peek.head.slice(0, 80) : '')
       };
     } catch (error) {
       return {
@@ -4733,7 +4790,8 @@
             + '再等下去也不会自己好：m3u8 的 911 只认"在官方播放体系里完成的验证"，'
             + '跟等多久无关。请点「🔓 重新打开官方播放页」，在打开的页面里完成验证'
             + '（确认出现绿色对勾再回来），然后点「✅ 我已验证」。'
-            + '若那边也一直弹，请把画面格数降到 6 格再试。（v' + VERSION + '）'
+            + '若官方页能正常播放、这里仍不行，点下方「🔍 诊断」——'
+            + '它会把这 5 种请求的原始结果摆出来，直接看出卡在哪一层。（v' + VERSION + '）'
           : pinned + '第 ' + (attempt + 1) + ' 轮仍是 911。已累计等 ' + formatWait(captchaWaitedMs(attempt))
             + '，再等 ' + formatWait(next) + ' 后重试（共 ' + (CAPTCHA_RETRY_BACKOFF_MS.length + 1)
             + ' 轮）。期间请勿点「确定」，也勿刷新。';
@@ -4829,6 +4887,66 @@
     if (active) active.captchaOpen = false;
   }
 
+  function renderDiag(dialog, text) {
+    if (!dialog || !dialog.diagPre) return;
+    dialog.diagPre.hidden = false;
+    if (dialog.diagPre.textContent !== text) dialog.diagPre.textContent = text;
+  }
+
+  // 一键诊断：同一条被拦的 m3u8，换 5 种方式各打一次，把"哪种能过"直接摆在浮层上。
+  // 靠猜已经猜了 8 轮，这次让 115 自己回答：是 UA 不对、Referer 不对、域不对，还是账号级风控。
+  async function runStreamDiagnostics(session, dialog) {
+    if (!session || session.closed) return null;
+    const pickcode = session.captchaPickcode;
+    if (!pickcode) {
+      if (dialog) setCaptchaDialogStatus(dialog, '当前没有待验证的 pickcode —— 先让某一格被 911 拦一次再诊断。');
+      return null;
+    }
+    const main = m3u8StreamUrl(pickcode);
+    const vod = m3u8StreamUrl(pickcode, 'https://115vod.com');
+    // 115Browser 的 UA 形状就是"Chrome UA + 末尾 115Browser/x"。
+    // 若 ③ 与 ② 结果完全一致，说明这个头被浏览器/油猴忽略了，不能据此排除 UA 因素。
+    const ua115 = navigator.userAgent.replace(/\s+$/, '') + ' 115Browser/27.0.5.7';
+    const cases = [
+      ['① 页面通道 115.com', 'page', main, {}],
+      ['② 后台通道 115.com', 'gm', main, {}],
+      ['③ 后台 + 115Browser UA', 'gm', main, { ua: ua115 }],
+      ['④ 后台 + 显式 Referer', 'gm', main, { referer: 'https://115.com/' }],
+      ['⑤ 后台 vod.115vod.com', 'gm', vod, {}]
+    ];
+    const lines = ['诊断 pickcode: ' + pickcode, ''];
+    const rows = [];
+    for (let i = 0; i < cases.length; i++) {
+      const [label, kind, url, opts] = cases[i];
+      if (dialog && dialog.session === session) {
+        setCaptchaDialogStatus(dialog, '诊断中（' + (i + 1) + '/' + cases.length + '）：' + label);
+        renderDiag(dialog, lines.join('\n'));
+      }
+      const row = await probeRaw(url, kind, opts);
+      rows.push({ label, ...row });
+      const verdict = row.ok ? '✅ 通' : '❌ ' + (row.error ? row.error : (row.code != null ? 'code ' + row.code : 'HTTP ' + (row.status || '-')));
+      lines.push(label + '  ' + verdict + '  [' + (row.status || '-') + ' · ' + row.ms + 'ms]');
+      lines.push('    ' + (row.head || '（响应体为空）'));
+      if (i < cases.length - 1) {
+        lines.push('');
+        await sleep(900);
+      }
+      if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
+    }
+    const pass = rows.filter(r => r.ok).map(r => r.label.split(' ')[0]);
+    const verdict = pass.length
+      ? '结论：' + pass.join('、') + ' 能取到 m3u8 —— 问题在通道/请求头，不在账号。'
+      : '结论：5 条全被拦 —— 账号级或该 pickcode 级风控（需等冷却或换账号）。';
+    lines.push('', verdict);
+    if (dialog && dialog.session === session) {
+      renderDiag(dialog, lines.join('\n'));
+      setCaptchaDialogStatus(dialog, verdict + ' 结果已贴在下方，可直接截图。');
+    }
+    session.captchaDiagRows = rows;
+    try { console.log('[115多画面] 取流诊断', rows); } catch (_) { /* 忽略 */ }
+    return rows;
+  }
+
   // 排查用：控制台执行 __115mvDiag()，会用"页面通道"和"后台通道"各探一次被拦的那条，
   // 打印状态码/响应首行。前者通、后者 911，就说明拦截是按请求来源判定的（不是账号状态）。
   function installAuthDiagnostics() {
@@ -4841,7 +4959,7 @@
           console.warn('[115多画面] 当前没有受阻的视频，诊断无从下手（先让某个格子被 911 拦下）');
           return null;
         }
-        const url = 'https://115.com/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8';
+        const url = m3u8StreamUrl(pickcode);
         const read = async (label, preferPage) => {
           const started = performance.now();
           try {
@@ -5113,7 +5231,7 @@
       // 走页面通道（带 Cookie），与 115 网页自身取流一致；被 911 拦下的概率低得多。
       await playlistSlot();   // 排队：一次只让一个 m3u8 请求出去
       if (session.closed || cell.failed) return;   // 排队期间被关掉/换片，就别发了
-      const result = await requestText('https://115.com/api/video/m3u8/' + encodeURIComponent(item.pickcode) + '.m3u8', controller.signal, 20000, '获取播放列表', true);
+      const result = await requestText(m3u8StreamUrl(item.pickcode), controller.signal, 20000, '获取播放列表', true);
       if (session.closed || (!resumeProbe && session.authBlocked) || generation !== cell.generation || cell.item !== item) return;
       timingMark(cell, 't3');
       const source = chooseSource(result.text, result.url, cellTargetHeight(session, cell));
@@ -10534,6 +10652,7 @@
     .captcha-step{margin:0;padding-left:2px}
     .captcha-step::marker{color:#5b9cf8;font-weight:800}
     .captcha-url-hint{margin:0;font-size:11px;color:#8ea3ba}
+    .captcha-diag{margin:0;padding:9px 11px;border:1px solid #2f4b6b;border-radius:8px;background:#0a121c;color:#a9c8e8;font-size:11px;line-height:1.55;white-space:pre-wrap;word-break:break-all;max-height:210px;overflow:auto;user-select:text;font-family:ui-monospace,Consolas,monospace}
     .captcha-url{display:block;padding:8px 10px;border:1px dashed #2f4b6b;border-radius:8px;background:#0d1723;color:#8fd0ff;font-size:11px;word-break:break-all;cursor:text;user-select:all}
     .captcha-status{margin:0;min-height:18px;font-size:12px;line-height:1.5;color:#8fb3dd}
     .captcha-actions{display:flex;flex-wrap:wrap;gap:8px}
