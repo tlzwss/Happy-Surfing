@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.47
+// @version      2.0.48
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.47';
+  const VERSION = '2.0.48';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -2841,14 +2841,18 @@
   function installVodCapture() {
     let pickcode = '';
     try { pickcode = new URL(location.href).searchParams.get('pickcode') || ''; } catch (_) { /* 忽略 */ }
+    // probe 只在 6 秒后发一次；之后 9/16/26 秒的 write(null) 会把结果抹掉
+    // （2.0.47 实际输出里正是这样：性能条目看得见那两条请求，payload.probe 却是 null）。
+    let lastProbe = null;
     const write = probe => {
+      if (probe) lastProbe = probe;
       const payload = {
         at: Date.now(),
         host: location.hostname,
         pickcode,
         ua: navigator.userAgent,
         resources: captureStreamUrls(30),
-        probe: probe || null
+        probe: lastProbe
       };
       try { GM_setValue(VOD_CAPTURE_KEY, payload); } catch (_) { /* 忽略 */ }
       renderVodHud(payload);
@@ -5022,7 +5026,12 @@
     const ago = Math.max(0, Math.round((Date.now() - Number(payload.at || 0)) / 1000));
     lines.push('官方页抓取（' + payload.host + (payload.pickcode ? ' · ' + payload.pickcode : '') +
       ' · ' + ago + ' 秒前）');
-    const res = Array.isArray(payload.resources) ? payload.resources : [];
+    const probe = Array.isArray(payload.probe) ? payload.probe : [];
+    // 剔除脚本自己在官方页发的两条试取：它们同样会被 performance 记下来，
+    // 混进"官方真实请求"里会误读（2.0.47 的输出里第 5、6 条就是它们）。
+    const probeUrls = new Set(probe.map(row => String(row.url || '')));
+    const res = (Array.isArray(payload.resources) ? payload.resources : [])
+      .filter(row => !probeUrls.has(String(row.url || '')));
     if (!res.length) {
       lines.push('  官方页里还没有取流请求 —— 在那边点开始播放、播几秒再回来');
     } else {
@@ -5037,7 +5046,6 @@
           : ' · 无查询参数（裸路径）'));
       } catch (_) { /* 忽略 */ }
     }
-    const probe = Array.isArray(payload.probe) ? payload.probe : [];
     if (probe.length) {
       lines.push('  官方页内同源试取（在那个上下文里发裸地址）：');
       probe.forEach(row => {

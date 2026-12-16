@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.47
+// @version      2.0.48
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
