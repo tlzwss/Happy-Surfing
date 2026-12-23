@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.49
+// @version      2.0.50
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.49';
+  const VERSION = '2.0.50';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -7633,8 +7633,9 @@
       /^\d+$/.test(String(parentId ?? ''));
   }
 
-  // 删除不喜欢视频后，若它所在的直接父目录已空，把空目录也移入回收站。
-  // 只检查“刚刚删过视频的直接父目录”，不向上级联；目录状态读不到或目录非空时一律保留。
+  // 删除不喜欢视频后，若视频所在文件夹已空，把空文件夹也移入回收站。
+  // 支持多级空目录级联：删掉空子目录后，继续向上检查它的父目录是否也空了，
+  // 直到遇到非空目录、根目录（parentId=0）或读不到状态为止；失败一律保留。
   function folderParentIdFromSnapshot(snapshot, folderId) {
     const segments = Array.isArray(snapshot && snapshot.pathSegments) ? snapshot.pathSegments : [];
     for (let i = segments.length - 1; i >= 0; i--) {
@@ -7680,19 +7681,46 @@
 
   async function cleanupEmptyParentFolders(session, folders) {
     const result = { removed: 0, failed: 0, error: '' };
+    const queue = [];
     for (const [folderId, meta] of folders) {
+      queue.push({
+        folderId: String(folderId),
+        hintParentId: String((meta && meta.parentId) || ''),
+        parentMap: (meta && meta.parentMap) || null,
+        chain: new Set()
+      });
+    }
+    const gone = new Set();
+    let halted = false;
+    while (queue.length && !halted) {
       if (session.closed) break;
+      const { folderId, hintParentId, parentMap, chain } = queue.shift();
+      if (gone.has(folderId) || chain.has(folderId)) continue;
+      if (!/^[1-9]\d*$/.test(folderId)) continue;
       try {
         const state = await readFolderState(folderId);
         if (!state.empty) continue;
-        const parentId = state.parentId || (meta && meta.parentId) || '';
+        const parentId = state.parentId || (parentMap && parentMap[folderId]) || hintParentId || '';
         if (!/^\d+$/.test(parentId)) continue;
         await enqueueRecycleBinDelete({ id: folderId, parentId }, session.accountId);
         result.removed++;
+        gone.add(folderId);
+        // 本目录刚被清空移走，它的上级目录可能也随之变空，继续向上检查。
+        // 只沿“刚删掉子目录”的分支上探：非空目录不会入队，根目录（parentId=0）不入队。
+        if (/^[1-9]\d*$/.test(parentId) && !gone.has(parentId)) {
+          const nextChain = new Set(chain);
+          nextChain.add(folderId);
+          queue.push({
+            folderId: parentId,
+            hintParentId: '',
+            parentMap,
+            chain: nextChain
+          });
+        }
       } catch (error) {
         result.failed++;
         result.error = String(error && error.message || error);
-        if ((error && error.outcomeUnknown) || /911|验证/.test(result.error)) break;
+        if ((error && error.outcomeUnknown) || /911|验证/.test(result.error)) halted = true;
       }
     }
     return result;
@@ -7712,8 +7740,8 @@
     const skipCount = dislikes.filter(entry => !recyclableVideoMark(entry)).length;
     const examples = [...byId.values()].slice(0, 3).map(entries => markedVideoName(entries[0])).join('\n');
     if (!window.confirm('将 ' + byId.size + ' 个不喜欢的视频移入 115 回收站？\n\n' + examples +
-        (byId.size > 3 ? '\n…' : '') + (skipCount ? '\n\n有 ' + skipCount + ' 条信息不全或结果待核实的记录将保留。' : '') +
-        '\n\n删除后若视频所在文件夹已变空，会一并移入回收站。')) return;
+        (byId.size > 3 ? '\n…' : '') +         (skipCount ? '\n\n有 ' + skipCount + ' 条信息不全或结果待核实的记录将保留。' : '') +
+        '\n\n删除后若视频所在文件夹（含连续多级空文件夹）已变空，会一并移入回收站。')) return;
     session.markBusy = true;
     renderVideoMarks(session);
     updateRoundControls(session);
@@ -7739,7 +7767,17 @@
         succeeded++;
         const parentId = String(entry.snapshot?.parentId || '').trim();
         if (/^[1-9]\d*$/.test(parentId) && !touchedFolders.has(parentId)) {
-          touchedFolders.set(parentId, { parentId: folderParentIdFromSnapshot(entry.snapshot, parentId) });
+          const parentMap = {};
+          const segments = Array.isArray(entry.snapshot?.pathSegments) ? entry.snapshot.pathSegments : [];
+          for (const segment of segments) {
+            if (segment && /^\d+$/.test(String(segment.id ?? '')) && /^\d+$/.test(String(segment.parentId ?? ''))) {
+              parentMap[String(segment.id)] = String(segment.parentId);
+            }
+          }
+          touchedFolders.set(parentId, {
+            parentId: folderParentIdFromSnapshot(entry.snapshot, parentId),
+            parentMap
+          });
         }
         const codes = entries.map(item => item.pickcode);
         codes.forEach(code => session.recycledVideoKeys.add(code));
