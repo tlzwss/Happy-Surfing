@@ -10,7 +10,7 @@
   - 安装包：<https://raw.githubusercontent.com/tlzwss/Happy-Surfing/main/userscripts/115-multiview-random-v2.user.js>
   - 版本头：<https://raw.githubusercontent.com/tlzwss/Happy-Surfing/main/userscripts/115-multiview-random-v2.meta.js>
 - **交流 / 反馈**：<https://github.com/tlzwss/Happy-Surfing/issues>
-- **当前版本**：2.0.55
+- **当前版本**：2.0.56
 
 ### 文件布局
 

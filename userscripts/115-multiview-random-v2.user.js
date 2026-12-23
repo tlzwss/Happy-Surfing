@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.55
+// @version      2.0.56
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.55';
+  const VERSION = '2.0.56';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -7652,9 +7652,12 @@
     const cid = String(folderId || '').trim();
     if (!/^[1-9]\d*$/.test(cid)) throw new Error('空目录检查的目录ID无效');
     const url = new URL('/files', INDEX_API_ORIGIN);
+    // 注意：这里绝不能带 nf=1。115 的 nf=1 表示“不显示文件（仅显示目录）”，
+    // 带上后 count 只统计子目录，文件夹里还有大量视频时也会返回 count=0、data=[]，
+    // 会被误判为空目录而整夹移入回收站（2.0.55 的重大 BUG）。
     url.search = new URLSearchParams({
       aid: '1', cid, cur: '1', show_dir: '1', count_folders: '0',
-      record_open_time: '0', o: 'user_ptime', asc: '0', limit: '20', offset: '0', nf: '1',
+      record_open_time: '0', o: 'user_ptime', asc: '0', limit: '20', offset: '0',
       _: String(Date.now())
     });
     const response = await requestText(url.href, undefined, 20000, '检查空目录');
@@ -7810,23 +7813,15 @@
         let state = await readFolderState(folderId);
         addLog(tag + ' 首次读取：' + describe(state));
         if (!state.empty && isOnlyRemoved(state)) {
-          if (state.complete === true) {
-            // 列表完整且列出的全是本批刚移入回收站的项 → 这个目录现在确实已空，不必等列表刷新。
-            state = Object.assign({}, state, { empty: true });
-            addLog(tag + ' 列表完整且只剩本批已删项 → 视为已空');
-          } else {
-            for (const delay of recheckDelays) {
-              if (session.closed) break;
-              await wait(delay);
-              state = await readFolderState(folderId);
-              addLog(tag + ' 等待 ' + delay + 'ms 后重查：' + describe(state));
-              if (state.empty || !isOnlyRemoved(state)) break;
-              if (state.complete === true) {
-                state = Object.assign({}, state, { empty: true });
-                addLog(tag + ' 列表完整且只剩本批已删项 → 视为已空');
-                break;
-              }
-            }
+          // 列表里只剩刚删掉的视频/子目录，可能只是列表滞后：等待重查。
+          // 绝不能凭“列表只剩已删项”就推断目录已空——只有 115 明确返回
+          // count=0 且 data=[] 时才允许删除目录；重查后仍非空一律保留（宁可残留空文件夹，绝不误删）。
+          for (const delay of recheckDelays) {
+            if (session.closed) break;
+            await wait(delay);
+            state = await readFolderState(folderId);
+            addLog(tag + ' 等待 ' + delay + 'ms 后重查：' + describe(state));
+            if (state.empty || !isOnlyRemoved(state)) break;
           }
         }
         if (!state.empty) { addLog(tag + ' 目录非空（或列表仍有其它项），保留并停止向上'); continue; }
