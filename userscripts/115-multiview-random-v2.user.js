@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.51
+// @version      2.0.52
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.51';
+  const VERSION = '2.0.52';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -7654,7 +7654,8 @@
     const url = new URL('/files', INDEX_API_ORIGIN);
     url.search = new URLSearchParams({
       aid: '1', cid, cur: '1', show_dir: '1', count_folders: '0',
-      record_open_time: '0', o: 'user_ptime', asc: '0', limit: '1', offset: '0', nf: '1'
+      record_open_time: '0', o: 'user_ptime', asc: '0', limit: '20', offset: '0', nf: '1',
+      _: String(Date.now())
     });
     const response = await requestText(url.href, undefined, 20000, '检查空目录');
     let payload;
@@ -7676,7 +7677,16 @@
         }
       }
     }
-    return { empty: count === 0 && payload.data.length === 0, parentId };
+    // 列出的条目 ID（视频是 fid，目录是 cid），用于识别“只剩本批刚删掉的项”的列表滞后。
+    const listedIds = payload.data.map(row => {
+      if (!row || typeof row !== 'object') return '?';
+      const raw = row.fid != null && row.fid !== ''
+        ? row.fid
+        : (row.cid != null && row.cid !== '' ? row.cid : '');
+      const id = String(raw).trim();
+      return id || '?';
+    });
+    return { empty: count === 0 && payload.data.length === 0, parentId, listedIds };
   }
 
   // 本次播放的“顶层文件夹”：用户选择的探索文件夹、同目录播放所在目录。
@@ -7697,8 +7707,18 @@
     return ids;
   }
 
-  async function cleanupEmptyParentFolders(session, folders, protectedIds = new Set()) {
+  // 子目录/视频刚移入回收站后，115 的父目录列表可能短暂滞后：
+  // 若列出来的全是刚删掉的项，按下面的间隔重查，避免把“其实已空”的上级目录误判成非空。
+  async function cleanupEmptyParentFolders(session, folders, protectedIds = new Set(), options = {}) {
     const result = { removed: 0, failed: 0, error: '' };
+    const wait = typeof options.wait === 'function'
+      ? options.wait
+      : ms => new Promise(resolve => setTimeout(resolve, ms));
+    const recheckDelays = Array.isArray(options.recheckDelays)
+      ? options.recheckDelays
+      : [500, 1000, 2000, 4000];
+    const removedIds = new Set(Array.from(options.removedIds || [],
+      value => String(value || '').trim()).filter(Boolean));
     const queue = [];
     for (const [folderId, meta] of folders) {
       queue.push({
@@ -7709,6 +7729,9 @@
       });
     }
     const gone = new Set();
+    const isStaleListing = state => Array.isArray(state && state.listedIds) &&
+      state.listedIds.length > 0 &&
+      state.listedIds.every(id => removedIds.has(String(id)));
     let halted = false;
     while (queue.length && !halted) {
       if (session.closed) break;
@@ -7718,13 +7741,22 @@
       if (protectedIds.has(folderId)) continue;
       if (!/^[1-9]\d*$/.test(folderId)) continue;
       try {
-        const state = await readFolderState(folderId);
+        let state = await readFolderState(folderId);
+        if (!state.empty && isStaleListing(state)) {
+          for (const delay of recheckDelays) {
+            if (session.closed) break;
+            await wait(delay);
+            state = await readFolderState(folderId);
+            if (state.empty || !isStaleListing(state)) break;
+          }
+        }
         if (!state.empty) continue;
         const parentId = state.parentId || (parentMap && parentMap[folderId]) || hintParentId || '';
         if (!/^\d+$/.test(parentId)) continue;
         await enqueueRecycleBinDelete({ id: folderId, parentId }, session.accountId);
         result.removed++;
         gone.add(folderId);
+        removedIds.add(folderId);
         // 本目录刚被清空移走，它的上级目录可能也随之变空，继续向上检查。
         // 只沿“刚删掉子目录”的分支上探：非空目录不会入队，根目录（parentId=0）不入队。
         if (/^[1-9]\d*$/.test(parentId) && !gone.has(parentId)) {
@@ -7769,6 +7801,7 @@
     const startedAt = Date.now();
     let succeeded = 0;
     const touchedFolders = new Map();
+    const removedVideoIds = new Set();
     const protectedFolders = protectedFolderIds(session);
     let batchError = null;
     try {
@@ -7786,6 +7819,8 @@
           throw error;
         }
         succeeded++;
+        const removedId = String(entry.snapshot?.id || '').trim();
+        if (removedId) removedVideoIds.add(removedId);
         const parentId = String(entry.snapshot?.parentId || '').trim();
         if (/^[1-9]\d*$/.test(parentId) && !touchedFolders.has(parentId)) {
           const parentMap = {};
@@ -7827,7 +7862,9 @@
           session.markMessage.textContent = '正在检查视频所在文件夹是否已空…';
           await yieldToUi();
         }
-        cleanup = await cleanupEmptyParentFolders(session, touchedFolders, protectedFolders);
+        cleanup = await cleanupEmptyParentFolders(session, touchedFolders, protectedFolders, {
+          removedIds: removedVideoIds
+        });
       } catch (error) {
         cleanup = { removed: 0, failed: 1, error: String(error && error.message || error) };
       }
