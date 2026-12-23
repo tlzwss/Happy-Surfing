@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.50
+// @version      2.0.51
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.50';
+  const VERSION = '2.0.51';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -7679,7 +7679,25 @@
     return { empty: count === 0 && payload.data.length === 0, parentId };
   }
 
-  async function cleanupEmptyParentFolders(session, folders) {
+  // 本次播放的“顶层文件夹”：用户选择的探索文件夹、同目录播放所在目录。
+  // 这些目录即使变空也保留，清理空文件夹时到此为止，不再向上越界。
+  function protectedFolderIds(session) {
+    const ids = new Set();
+    const add = value => {
+      const cid = String(value || '').trim();
+      if (/^[1-9]\d*$/.test(cid)) ids.add(cid);
+    };
+    const filters = session && (session.fullDiskSource?.filters || session.filters);
+    if (filters && filters.sourceMode === 'folders' && Array.isArray(filters.folders)) {
+      filters.folders.forEach(folder => add(folder && folder.cid));
+    }
+    if (session && session.sameFolderMode && session.sameFolderMode.active) {
+      add(session.sameFolderMode.folderId);
+    }
+    return ids;
+  }
+
+  async function cleanupEmptyParentFolders(session, folders, protectedIds = new Set()) {
     const result = { removed: 0, failed: 0, error: '' };
     const queue = [];
     for (const [folderId, meta] of folders) {
@@ -7696,6 +7714,8 @@
       if (session.closed) break;
       const { folderId, hintParentId, parentMap, chain } = queue.shift();
       if (gone.has(folderId) || chain.has(folderId)) continue;
+      // 顶层文件夹不可删除：不检查、不删除，也不再继续向上。
+      if (protectedIds.has(folderId)) continue;
       if (!/^[1-9]\d*$/.test(folderId)) continue;
       try {
         const state = await readFolderState(folderId);
@@ -7741,7 +7761,7 @@
     const examples = [...byId.values()].slice(0, 3).map(entries => markedVideoName(entries[0])).join('\n');
     if (!window.confirm('将 ' + byId.size + ' 个不喜欢的视频移入 115 回收站？\n\n' + examples +
         (byId.size > 3 ? '\n…' : '') +         (skipCount ? '\n\n有 ' + skipCount + ' 条信息不全或结果待核实的记录将保留。' : '') +
-        '\n\n删除后若视频所在文件夹（含连续多级空文件夹）已变空，会一并移入回收站。')) return;
+        '\n\n删除后若视频所在文件夹（含连续多级空文件夹）已变空，会一并移入回收站；顶层文件夹会保留。')) return;
     session.markBusy = true;
     renderVideoMarks(session);
     updateRoundControls(session);
@@ -7749,6 +7769,7 @@
     const startedAt = Date.now();
     let succeeded = 0;
     const touchedFolders = new Map();
+    const protectedFolders = protectedFolderIds(session);
     let batchError = null;
     try {
       updateMarkProgress(session, { done: 0, total, label: '正在移入 115 回收站', startedAt });
@@ -7806,7 +7827,7 @@
           session.markMessage.textContent = '正在检查视频所在文件夹是否已空…';
           await yieldToUi();
         }
-        cleanup = await cleanupEmptyParentFolders(session, touchedFolders);
+        cleanup = await cleanupEmptyParentFolders(session, touchedFolders, protectedFolders);
       } catch (error) {
         cleanup = { removed: 0, failed: 1, error: String(error && error.message || error) };
       }
