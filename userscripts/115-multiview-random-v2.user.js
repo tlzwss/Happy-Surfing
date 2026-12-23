@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.48
+// @version      2.0.49
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.48';
+  const VERSION = '2.0.49';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -2820,8 +2820,10 @@
         (document.body || document.documentElement).appendChild(box);
       }
       box.__payload = payload;
-      const res = Array.isArray(payload.resources) ? payload.resources : [];
-      const probe = Array.isArray(payload.probe) ? payload.probe : [];
+      const probeUrls = new Set((Array.isArray(payload.probe) ? payload.probe : [])
+        .map(row => String(row && row.url || '')));
+      const res = (Array.isArray(payload.resources) ? payload.resources : [])
+        .filter(row => !probeUrls.has(String(row && row.url || '')));
       const open = box.dataset.open === '1';
       const lines = ['[115多画面 v' + VERSION + '] 官方页抓取 · ' + res.length + ' 条'];
       if (!res.length) {
@@ -2830,10 +2832,6 @@
         (open ? res : res.slice(0, 3)).forEach((row, i) => lines.push((i + 1) + '. ' + row.url));
         if (!open && res.length > 3) lines.push('…点我展开全部（共 ' + res.length + ' 条）');
       }
-      probe.forEach(row => {
-        const ok = /^#EXTM3U/.test(String(row.head || ''));
-        lines.push((ok ? '✅ 同源通  ' : '❌ ' + (row.status || 'ERR') + '  ') + row.url);
-      });
       box.textContent = lines.join('\n');
     } catch (_) { /* 忽略 */ }
   }
@@ -2841,40 +2839,24 @@
   function installVodCapture() {
     let pickcode = '';
     try { pickcode = new URL(location.href).searchParams.get('pickcode') || ''; } catch (_) { /* 忽略 */ }
-    // probe 只在 6 秒后发一次；之后 9/16/26 秒的 write(null) 会把结果抹掉
-    // （2.0.47 实际输出里正是这样：性能条目看得见那两条请求，payload.probe 却是 null）。
-    let lastProbe = null;
-    const write = probe => {
-      if (probe) lastProbe = probe;
+    const write = () => {
       const payload = {
         at: Date.now(),
         host: location.hostname,
         pickcode,
         ua: navigator.userAgent,
-        resources: captureStreamUrls(30),
-        probe: lastProbe
+        resources: captureStreamUrls(30)
       };
       try { GM_setValue(VOD_CAPTURE_KEY, payload); } catch (_) { /* 忽略 */ }
       renderVodHud(payload);
       try { console.log('[115多画面 ' + VERSION + ' 官方页抓取]', payload); } catch (_) { /* 忽略 */ }
       return payload;
     };
-    write(null);
+    write();
     // 官方页是 SPA，播放请求会晚到；分几个时间点重抓，取并集。
-    [1500, 4000, 9000, 16000, 26000].forEach(ms => setTimeout(() => write(null), ms));
-    // 同源试取：在"刚刚验证通过"的上下文里发一次裸地址。
-    // 能通 → 说明差的是域/上下文；仍 911 → 说明这个接口本身不再对第三方签发地址。
-    if (!pickcode) return;
-    const tries = [
-      location.origin + '/api/video/m3u8/' + encodeURIComponent(pickcode) + '.m3u8',
-      location.origin + '/api/video/m3u8/?pickcode=' + encodeURIComponent(pickcode)
-    ];
-    setTimeout(() => {
-      Promise.all(tries.map(url => fetch(url, { credentials: 'include', cache: 'no-store' })
-        .then(r => r.text().then(text => ({ url, status: r.status, head: String(text || '').slice(0, 160) })))
-        .catch(err => ({ url, status: 0, head: 'ERR ' + String((err && err.message) || err) }))
-      )).then(rows => write(rows));
-    }, 6000);
+    // 2.0.49：删掉 2.0.46 加的同源试取。机制已查清，验证页里再自发两条裸请求只会多出两条 ❌ 记录，
+    // 还得让浏览器多打两次请求；这里只做纯旁观抓取，不发任何额外请求。
+    [1500, 4000, 9000, 16000, 26000].forEach(ms => setTimeout(write, ms));
   }
 
   // 本条脚本只在 115.com 主站做多画面；在官方播放页只装抓取器就退出。
@@ -5027,11 +5009,10 @@
     lines.push('官方页抓取（' + payload.host + (payload.pickcode ? ' · ' + payload.pickcode : '') +
       ' · ' + ago + ' 秒前）');
     const probe = Array.isArray(payload.probe) ? payload.probe : [];
-    // 剔除脚本自己在官方页发的两条试取：它们同样会被 performance 记下来，
-    // 混进"官方真实请求"里会误读（2.0.47 的输出里第 5、6 条就是它们）。
-    const probeUrls = new Set(probe.map(row => String(row.url || '')));
+    // 兼容旧版本残留的本地抓取数据：只过滤掉当年脚本自己发过的两条试取，不再展示「同源试取」。
+    const probeUrls = new Set(probe.map(row => String(row && row.url || '')));
     const res = (Array.isArray(payload.resources) ? payload.resources : [])
-      .filter(row => !probeUrls.has(String(row.url || '')));
+      .filter(row => !probeUrls.has(String(row && row.url || '')));
     if (!res.length) {
       lines.push('  官方页里还没有取流请求 —— 在那边点开始播放、播几秒再回来');
     } else {
@@ -5045,14 +5026,6 @@
           ? ' · 带查询参数 ' + first.search.slice(0, 90)
           : ' · 无查询参数（裸路径）'));
       } catch (_) { /* 忽略 */ }
-    }
-    if (probe.length) {
-      lines.push('  官方页内同源试取（在那个上下文里发裸地址）：');
-      probe.forEach(row => {
-        const ok = /^#EXTM3U/.test(String(row.head || ''));
-        lines.push('    ' + (ok ? '✅ 通' : '❌ ' + (row.status || 'ERR')) + '  ' + row.url);
-        lines.push('       ' + String(row.head || '（空）').replace(/\s+/g, ' ').slice(0, 150));
-      });
     }
     return lines;
   }
@@ -7660,6 +7633,71 @@
       /^\d+$/.test(String(parentId ?? ''));
   }
 
+  // 删除不喜欢视频后，若它所在的直接父目录已空，把空目录也移入回收站。
+  // 只检查“刚刚删过视频的直接父目录”，不向上级联；目录状态读不到或目录非空时一律保留。
+  function folderParentIdFromSnapshot(snapshot, folderId) {
+    const segments = Array.isArray(snapshot && snapshot.pathSegments) ? snapshot.pathSegments : [];
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const segment = segments[i];
+      if (segment && String(segment.id || '') === String(folderId) &&
+          /^\d+$/.test(String(segment.parentId ?? ''))) {
+        return String(segment.parentId);
+      }
+    }
+    return '';
+  }
+
+  async function readFolderState(folderId) {
+    const cid = String(folderId || '').trim();
+    if (!/^[1-9]\d*$/.test(cid)) throw new Error('空目录检查的目录ID无效');
+    const url = new URL('/files', INDEX_API_ORIGIN);
+    url.search = new URLSearchParams({
+      aid: '1', cid, cur: '1', show_dir: '1', count_folders: '0',
+      record_open_time: '0', o: 'user_ptime', asc: '0', limit: '1', offset: '0', nf: '1'
+    });
+    const response = await requestText(url.href, undefined, 20000, '检查空目录');
+    let payload;
+    try { payload = JSON.parse(response.text); }
+    catch { throw new Error('115 目录状态返回格式无效'); }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) ||
+        payload.state !== true || !Array.isArray(payload.data)) {
+      throw new Error(String(payload && (payload.error || payload.msg || payload.message) || '115 未确认目录状态').slice(0, 120));
+    }
+    const count = Number(payload.count);
+    if (!Number.isFinite(count) || count < 0) throw new Error('115 目录状态缺少有效总数');
+    let parentId = '';
+    if (Array.isArray(payload.path)) {
+      for (let i = payload.path.length - 1; i >= 0; i--) {
+        const segment = payload.path[i];
+        if (segment && String(segment.cid ?? '') === cid && /^\d+$/.test(String(segment.pid ?? ''))) {
+          parentId = String(segment.pid);
+          break;
+        }
+      }
+    }
+    return { empty: count === 0 && payload.data.length === 0, parentId };
+  }
+
+  async function cleanupEmptyParentFolders(session, folders) {
+    const result = { removed: 0, failed: 0, error: '' };
+    for (const [folderId, meta] of folders) {
+      if (session.closed) break;
+      try {
+        const state = await readFolderState(folderId);
+        if (!state.empty) continue;
+        const parentId = state.parentId || (meta && meta.parentId) || '';
+        if (!/^\d+$/.test(parentId)) continue;
+        await enqueueRecycleBinDelete({ id: folderId, parentId }, session.accountId);
+        result.removed++;
+      } catch (error) {
+        result.failed++;
+        result.error = String(error && error.message || error);
+        if ((error && error.outcomeUnknown) || /911|验证/.test(result.error)) break;
+      }
+    }
+    return result;
+  }
+
   async function recycleDislikedVideos(session) {
     if (session.closed || session.markBusy) return;
     const dislikes = [...session.videoMarks.values()].filter(entry => entry.mark === 'dislike');
@@ -7674,13 +7712,16 @@
     const skipCount = dislikes.filter(entry => !recyclableVideoMark(entry)).length;
     const examples = [...byId.values()].slice(0, 3).map(entries => markedVideoName(entries[0])).join('\n');
     if (!window.confirm('将 ' + byId.size + ' 个不喜欢的视频移入 115 回收站？\n\n' + examples +
-        (byId.size > 3 ? '\n…' : '') + (skipCount ? '\n\n有 ' + skipCount + ' 条信息不全或结果待核实的记录将保留。' : ''))) return;
+        (byId.size > 3 ? '\n…' : '') + (skipCount ? '\n\n有 ' + skipCount + ' 条信息不全或结果待核实的记录将保留。' : '') +
+        '\n\n删除后若视频所在文件夹已变空，会一并移入回收站。')) return;
     session.markBusy = true;
     renderVideoMarks(session);
     updateRoundControls(session);
     const total = byId.size;
     const startedAt = Date.now();
     let succeeded = 0;
+    const touchedFolders = new Map();
+    let batchError = null;
     try {
       updateMarkProgress(session, { done: 0, total, label: '正在移入 115 回收站', startedAt });
       for (const entries of byId.values()) {
@@ -7696,6 +7737,10 @@
           throw error;
         }
         succeeded++;
+        const parentId = String(entry.snapshot?.parentId || '').trim();
+        if (/^[1-9]\d*$/.test(parentId) && !touchedFolders.has(parentId)) {
+          touchedFolders.set(parentId, { parentId: folderParentIdFromSnapshot(entry.snapshot, parentId) });
+        }
         const codes = entries.map(item => item.pickcode);
         codes.forEach(code => session.recycledVideoKeys.add(code));
         await preferenceStore.setVideoMarks(session.accountId, codes, '');
@@ -7712,22 +7757,40 @@
         });
         await yieldToUi();
       }
-      session.markMessage.textContent = '已移入 115 回收站 ' + succeeded + ' 个视频' +
-        (skipCount ? '，保留 ' + skipCount + ' 条待处理记录' : '');
     } catch (error) {
-      session.markMessage.textContent = '批量操作已暂停，已移入 ' + succeeded + ' 个视频。' + String(error?.message || error);
-    } finally {
-      session.markBusy = false;
-      hideMarkProgress(session);
-      try {
-        await refreshVideoMarks(session);
-      } catch (error) {
-        showVideoMarksError(session, error);
-      }
-      if (!session.favoriteFolderPlayback?.active && session.fullDiskSource) refillSessionFullDisk(session);
-      renderVideoMarks(session);
-      updateRoundControls(session);
+      batchError = error;
     }
+    let cleanup = { removed: 0, failed: 0, error: '' };
+    if (touchedFolders.size) {
+      try {
+        if (!batchError) {
+          updateMarkProgress(session, { done: succeeded, total, label: '正在清理空文件夹', startedAt });
+          session.markMessage.textContent = '正在检查视频所在文件夹是否已空…';
+          await yieldToUi();
+        }
+        cleanup = await cleanupEmptyParentFolders(session, touchedFolders);
+      } catch (error) {
+        cleanup = { removed: 0, failed: 1, error: String(error && error.message || error) };
+      }
+    }
+    const cleanupNote = cleanup.removed || cleanup.failed
+      ? '；一并清理空文件夹 ' + cleanup.removed + ' 个' +
+        (cleanup.failed ? '，' + cleanup.failed + ' 个清理失败：' + cleanup.error : '')
+      : '';
+    session.markMessage.textContent = batchError
+      ? '批量操作已暂停，已移入 ' + succeeded + ' 个视频。' + String(batchError?.message || batchError) + cleanupNote
+      : '已移入 115 回收站 ' + succeeded + ' 个视频' +
+        (skipCount ? '，保留 ' + skipCount + ' 条待处理记录' : '') + cleanupNote;
+    session.markBusy = false;
+    hideMarkProgress(session);
+    try {
+      await refreshVideoMarks(session);
+    } catch (error) {
+      showVideoMarksError(session, error);
+    }
+    if (!session.favoriteFolderPlayback?.active && session.fullDiskSource) refillSessionFullDisk(session);
+    renderVideoMarks(session);
+    updateRoundControls(session);
   }
 
   function restoreLikePlayback(session, restore, resume) {
