@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.53
+// @version      2.0.54
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.53';
+  const VERSION = '2.0.54';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -7740,6 +7740,11 @@
     const recheckDelays = Array.isArray(options.recheckDelays)
       ? options.recheckDelays
       : [500, 1000, 2000, 4000];
+    // 115 的回收站删除是异步任务，连续删目录会返回“删除[xx]操作尚未执行完成，请稍后再试”；
+    // 遇到这种明确未执行的忙提示时等待重试同一个目录，不能当成失败丢掉（否则级联在这里中断）。
+    const busyDelays = Array.isArray(options.busyRetryDelays)
+      ? options.busyRetryDelays
+      : [1000, 2000, 3000, 5000, 8000, 12000];
     const removedIds = new Set(Array.from(options.removedIds || [],
       value => String(value || '').trim()).filter(Boolean));
     addLog('[115多画面 ' + VERSION + ' 空文件夹清理] 顶层保护=[' +
@@ -7802,7 +7807,20 @@
         const fromMap = (parentMap && parentMap[folderId]) || '';
         const parentId = fromApi || fromMap || hintParentId || '';
         if (!/^\d+$/.test(parentId)) { addLog(tag + ' 已空，但无法确定上级目录ID，停止向上'); continue; }
-        await enqueueRecycleBinDelete({ id: folderId, parentId }, session.accountId);
+        let deleteAttempt = 0;
+        for (;;) {
+          try {
+            await enqueueRecycleBinDelete({ id: folderId, parentId }, session.accountId);
+            break;
+          } catch (error) {
+            const msg = String(error && error.message || error);
+            const busy = !(error && error.outcomeUnknown) && /尚未执行完成|请稍后再试/.test(msg);
+            if (!busy || deleteAttempt >= busyDelays.length) throw error;
+            const delay = busyDelays[deleteAttempt++];
+            addLog(tag + ' 115提示删除尚未完成，等待 ' + delay + 'ms 后重试（第 ' + deleteAttempt + ' 次）：' + msg.slice(0, 100));
+            await wait(delay);
+          }
+        }
         result.removed++;
         gone.add(folderId);
         removedIds.add(folderId);
