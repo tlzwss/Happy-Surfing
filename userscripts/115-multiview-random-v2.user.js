@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.54
+// @version      2.0.55
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.54';
+  const VERSION = '2.0.55';
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -7749,17 +7749,43 @@
       value => String(value || '').trim()).filter(Boolean));
     addLog('[115多画面 ' + VERSION + ' 空文件夹清理] 顶层保护=[' +
       Array.from(protectedIds).join(',') + '] 本批已删视频/目录数=' + removedIds.size);
-    const queue = [];
+    // 初始目录按“在本次受影响目录里的嵌套深度”从深到浅排序：
+    // 先处理最内层空目录，删除后上级自然进入级联；已排在后面的上级目录只需读一次，
+    // 避免先读上层被判“非空（其实还装着待删子目录）”、删完子目录后又重读一遍。
+    const touchedMeta = new Map();
+    for (const [folderId, meta] of folders) touchedMeta.set(String(folderId), meta || {});
+    const depthCache = new Map();
+    const depthOf = (id, seen = new Set()) => {
+      if (depthCache.has(id)) return depthCache.get(id);
+      if (seen.has(id)) return 0;
+      seen.add(id);
+      const pid = String((touchedMeta.get(id) && touchedMeta.get(id).parentId) || '').trim();
+      const depth = touchedMeta.has(pid) ? 1 + depthOf(pid, seen) : 0;
+      depthCache.set(id, depth);
+      return depth;
+    };
+    const rawQueue = [];
     for (const [folderId, meta] of folders) {
-      queue.push({
-        folderId: String(folderId),
+      const id = String(folderId);
+      rawQueue.push({
+        folderId: id,
         hintParentId: String((meta && meta.parentId) || ''),
         parentMap: (meta && meta.parentMap) || null,
         chain: new Set(),
-        source: 'initial'
+        source: 'initial',
+        depth: depthOf(id)
       });
     }
-    addLog('初始待检查目录（按顺序）：' + queue.map(item => item.folderId).join(', '));
+    rawQueue.sort((a, b) => b.depth - a.depth);
+    const skippedProtected = rawQueue.filter(item => protectedIds.has(item.folderId));
+    const queue = rawQueue.filter(item => !protectedIds.has(item.folderId));
+    const pending = new Set(queue.map(item => item.folderId));
+    addLog('初始待检查目录（按嵌套从深到浅）：' +
+      queue.map(item => item.folderId + '(深度' + item.depth + ')').join(', '));
+    if (skippedProtected.length) {
+      addLog('初始目录命中顶层保护、直接跳过：' +
+        skippedProtected.map(item => item.folderId).join(', '));
+    }
     const gone = new Set();
     const isOnlyRemoved = state => Array.isArray(state && state.listedIds) &&
       state.listedIds.length > 0 &&
@@ -7772,6 +7798,7 @@
     while (queue.length && !halted) {
       if (session.closed) break;
       const { folderId, hintParentId, parentMap, chain, source } = queue.shift();
+      pending.delete(folderId);
       step++;
       const tag = '[' + step + '] ' + folderId + '（' + (source === 'cascade' ? '级联' : '初始') + '）';
       if (gone.has(folderId)) { addLog(tag + ' 已删除过，跳过'); continue; }
@@ -7828,17 +7855,25 @@
           (fromApi ? '接口' : (fromMap ? '快照' : '元数据')) + '）');
         // 本目录刚被清空移走，它的上级目录可能也随之变空，继续向上检查。
         // 只沿“刚删掉子目录”的分支上探：非空目录不会入队，根目录（parentId=0）不入队。
-        if (/^[1-9]\d*$/.test(parentId) && !gone.has(parentId)) {
-          const nextChain = new Set(chain);
-          nextChain.add(folderId);
-          queue.push({
-            folderId: parentId,
-            hintParentId: '',
-            parentMap,
-            chain: nextChain,
-            source: 'cascade'
-          });
-          addLog(tag + ' → 继续向上检查上级 ' + parentId);
+        if (protectedIds.has(parentId)) {
+          addLog(tag + ' → 上级 ' + parentId + ' 是顶层受保护目录，停止向上');
+        } else if (/^[1-9]\d*$/.test(parentId) && !gone.has(parentId)) {
+          if (pending.has(parentId)) {
+            // 上级已经在待检查队列里（初始按深度排序后必然排在后面），到它时直接检查即可。
+            addLog(tag + ' → 上级 ' + parentId + ' 已在待检查队列，稍后检查');
+          } else {
+            const nextChain = new Set(chain);
+            nextChain.add(folderId);
+            queue.push({
+              folderId: parentId,
+              hintParentId: '',
+              parentMap,
+              chain: nextChain,
+              source: 'cascade'
+            });
+            pending.add(parentId);
+            addLog(tag + ' → 继续向上检查上级 ' + parentId);
+          }
         }
       } catch (error) {
         result.failed++;
