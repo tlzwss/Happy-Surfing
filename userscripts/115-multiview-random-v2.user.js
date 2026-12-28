@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.59
+// @version      2.0.60
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,20 +2761,22 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.59';
+  const VERSION = '2.0.60';
 
-  // 「全部换一批」自动标记模式：off=关闭 / pending=待定 / dislike=不喜欢。
+  // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
+  // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
+  // 一旦开启，被换走的视频会写入标记并退出随机抽取池，需取消标记才会重新进入抽取池。
   // 用 GM 存储（播放器界面偏好，跨账号共享），不进 IndexedDB 账号设置，避免动备份格式。
   const SWAP_AUTO_MARK_KEY = 'mv_swap_auto_mark';
   const SWAP_AUTO_MARK_MODES = ['off', 'pending', 'dislike'];
   function getSwapAutoMark() {
     try {
-      const value = String(typeof GM_getValue === 'function' ? GM_getValue(SWAP_AUTO_MARK_KEY, 'pending') : 'pending');
-      return SWAP_AUTO_MARK_MODES.includes(value) ? value : 'pending';
-    } catch (_) { return 'pending'; }
+      const value = String(typeof GM_getValue === 'function' ? GM_getValue(SWAP_AUTO_MARK_KEY, 'off') : 'off');
+      return SWAP_AUTO_MARK_MODES.includes(value) ? value : 'off';
+    } catch (_) { return 'off'; }
   }
   function setSwapAutoMark(mode) {
-    const next = SWAP_AUTO_MARK_MODES.includes(mode) ? mode : 'pending';
+    const next = SWAP_AUTO_MARK_MODES.includes(mode) ? mode : 'off';
     try { if (typeof GM_setValue === 'function') GM_setValue(SWAP_AUTO_MARK_KEY, next); } catch (_) {}
     return next;
   }
@@ -5509,14 +5511,17 @@
     return cell.index < session.layoutCount && (!session.focusSlotId || session.focusSlotId === cell.slotId);
   }
 
-  // 记录「全部换一批」中被换走的原视频及其快照，供事后按批次自动标记。
+  // 只记录「全部换一批」本次真正换走的原视频及其快照，供事后按批次自动标记。
+  // scope 锁定 slotId→原 pickcode：手动换片、播放结束自动换片、标记后自动换下一个等
+  // 其他 replaceCell 路径都不会被误标；同目录异步补位期间若用户又手动换过某格也不会误标。
   function collectSwapReplaced(session, cell) {
     const job = session && session.autoMarkSwap;
     // 同目录模式的窗口由补位完成事件关闭，不按经过时间截断，避免慢目录读取漏标。
     const withinWindow = Boolean(job && job.state) || (job && Date.now() <= job.until);
-    if (!job || !job.active || !withinWindow || !cell || cell.locked || !cell.item) return;
+    if (!job || !job.active || job.collecting === false || !withinWindow || !cell || cell.locked || !cell.item) return;
     const key = itemKey(cell.item);
     if (!key || job.collected.has(key) || job.consumed.has(key)) return;
+    if (job.scope && job.scope.get(cell.slotId) !== key) return;
     const snapshot = favoriteSnapshotFromEntry({ item: {
       ...cell.item,
       path: cell.fullFilePath || cell.item.path,
@@ -5525,15 +5530,24 @@
     job.collected.set(key, { pickcode: key, snapshot });
   }
 
+  // cells 是本次「全部换一批」的目标窗口；scope 记住每格被换走前的 pickcode。
   // 普通模式换片同步完成，1.5 秒兜底即可；同目录模式的窗口只由补位完成事件关闭，
   // 不设时间上限（ensureSameFolderCandidates 自带 MAX_CANDIDATES 与 abort/finally 兜底）。
-  function beginSwapAutoMark(session) {
+  function beginSwapAutoMark(session, cells) {
     if (!session) return;
     if (getSwapAutoMark() === 'off') { session.autoMarkSwap = null; return; }
     const state = session.sameFolderMode && session.sameFolderMode.active ? session.sameFolderMode : null;
+    const scope = Array.isArray(cells) ? new Map() : null;
+    if (scope) {
+      for (const cell of cells) {
+        if (!cell || cell.locked || !cell.item) continue;
+        const key = itemKey(cell.item);
+        if (key) scope.set(cell.slotId, key);
+      }
+    }
     session.autoMarkSwap = {
-      active: true, until: Date.now() + 1500, state,
-      collected: new Map(), consumed: new Set()
+      active: true, until: Date.now() + 1500, state, scope,
+      collecting: true, collected: new Map(), consumed: new Set()
     };
   }
 
@@ -5545,6 +5559,7 @@
     const stillFilling = session.sameFolderMode === state && state.active &&
       (Boolean(state.readPromise) || state.loading || state.pendingSlotIds.size > 0);
     if (stillFilling) return;
+    job.collecting = false;
     job.active = false;
     session.autoMarkSwap = null;
   }
@@ -5914,7 +5929,7 @@
       updateRoundControls(session);
       return;
     }
-    beginSwapAutoMark(session);
+    beginSwapAutoMark(session, targets);
     targets.forEach(cell => state.pendingSlotIds.add(cell.slotId));
     const replaced = fillSameFolderCells(session, state);
     if (state.pendingSlotIds.size && !state.loading && state.randomEngine?.hasMore()) {
@@ -6057,7 +6072,7 @@
       updateRoundControls(session);
       return;
     }
-    beginSwapAutoMark(session);
+    beginSwapAutoMark(session, targets);
     let replaced = 0;
     let stagger = 0;
     for (const cell of targets) {
@@ -6346,6 +6361,8 @@
   async function flushSwapAutoMarks(session) {
     const job = session && session.autoMarkSwap;
     if (!job || !job.active) return;
+    // 普通模式同步换片已结束，立即停止收集；同目录模式仍在异步补位，保持收集直到补位收口。
+    if (!job.state) job.collecting = false;
     const mode = getSwapAutoMark();
     if (mode === 'off') {
       if (Date.now() > job.until) session.autoMarkSwap = null;
@@ -8421,9 +8438,9 @@
     session.swapAutoMarkSelect = element('select', 'mark-batch-select');
     session.swapAutoMarkSelect.setAttribute('aria-label', '全部换一批时自动标记模式');
     for (const [value, text] of [
-      ['off', '关闭'],
-      ['pending', '标为待定（安全，可取消/整批删除）'],
-      ['dislike', '标为不喜欢（直接进待清理）']
+      ['off', '关闭（默认 · 只换片不标记）'],
+      ['pending', '标为待定（退出抽取池，可取消/整批删除）'],
+      ['dislike', '标为不喜欢（退出抽取池，直接进待清理）']
     ]) {
       const option = element('option', '', text);
       option.value = value;
@@ -8439,7 +8456,7 @@
     autoMarkRow.append(session.swapAutoMarkSelect);
     const hint = element('small', 'favorite-message',
       '标记即视为已处理：喜欢＝保留、不喜欢＝待清理、待定＝先放一放（既不保留也不清理）；三者都不再进入随机播放并自动换下一个，取消标记可让它回到抽取池。' +
-      '自动标记只作用于换走的未锁定窗口，且不会覆盖已有标记；在本页按「本次播放」批次一键取消或整批删除。');
+      '自动标记默认关闭；开启后只作用于「全部换一批」本次换走的未锁定窗口，且不会覆盖已有标记。注意：被自动标记的视频会退出随机抽取池，想让它们重新出现请在本页按「本次播放」批次一键取消标记。');
     panel.append(heading, tabs, hint, autoMarkRow, actions, session.markBatchRow, session.markProgress,
       session.markList, session.markMessage, cleanupLogWrap, groups);
     renderVideoMarks(session);
