@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.57
+// @version      2.0.58
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.57';
+  const VERSION = '2.0.58';
 
   // 「全部换一批」自动标记模式：off=关闭 / pending=待定 / dislike=不喜欢。
   // 用 GM 存储（播放器界面偏好，跨账号共享），不进 IndexedDB 账号设置，避免动备份格式。
@@ -5523,12 +5523,28 @@
     job.collected.set(key, { pickcode: key, snapshot });
   }
 
+  // 普通模式换片同步完成，1.5 秒兜底即可；同目录模式由补位完成事件主动收口，
+  // 10 秒只作为目录读取卡死时的硬上限，不再固定等满 10 秒。
   function beginSwapAutoMark(session) {
     if (!session) return;
     if (getSwapAutoMark() === 'off') { session.autoMarkSwap = null; return; }
+    const state = session.sameFolderMode && session.sameFolderMode.active ? session.sameFolderMode : null;
     session.autoMarkSwap = {
-      active: true, until: Date.now() + 10000, collected: new Map(), consumed: new Set()
+      active: true, until: Date.now() + (state ? 10000 : 1500), state,
+      collected: new Map(), consumed: new Set()
     };
+  }
+
+  // 同目录补位（readPromise / loading / pendingSlotIds）全部结束后立即关闭收集窗口。
+  function closeSwapAutoMarkIfIdle(session) {
+    const job = session && session.autoMarkSwap;
+    if (!job || !job.active || !job.state) return;
+    const state = job.state;
+    const stillFilling = session.sameFolderMode === state && state.active &&
+      (Boolean(state.readPromise) || state.loading || state.pendingSlotIds.size > 0);
+    if (stillFilling) return;
+    job.active = false;
+    session.autoMarkSwap = null;
   }
 
   function replaceCell(session, cell, item, loadDelayMs = 0) {
@@ -5745,7 +5761,11 @@
       throw error;
     }).finally(() => {
       state.readPromise = null;
-      if (!session.closed && session.sameFolderMode === state && state.active) updateRoundControls(session);
+      if (!session.closed && session.sameFolderMode === state && state.active) {
+        updateRoundControls(session);
+        void flushSwapAutoMarks(session);
+      }
+      closeSwapAutoMarkIfIdle(session);
     });
     return state.readPromise;
   }
@@ -5902,6 +5922,7 @@
       ? '已提交同目录换片请求，正在等待索引补充'
       : '已从同目录替换 ' + replaced + ' 格';
     void flushSwapAutoMarks(session);
+    if (!state.readPromise && !state.loading && !state.pendingSlotIds.size) closeSwapAutoMarkIfIdle(session);
     updateRoundControls(session);
   }
 
