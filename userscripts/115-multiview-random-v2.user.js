@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.56
+// @version      2.0.57
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,24 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.56';
+  const VERSION = '2.0.57';
+
+  // 「全部换一批」自动标记模式：off=关闭 / pending=待定 / dislike=不喜欢。
+  // 用 GM 存储（播放器界面偏好，跨账号共享），不进 IndexedDB 账号设置，避免动备份格式。
+  const SWAP_AUTO_MARK_KEY = 'mv_swap_auto_mark';
+  const SWAP_AUTO_MARK_MODES = ['off', 'pending', 'dislike'];
+  function getSwapAutoMark() {
+    try {
+      const value = String(typeof GM_getValue === 'function' ? GM_getValue(SWAP_AUTO_MARK_KEY, 'pending') : 'pending');
+      return SWAP_AUTO_MARK_MODES.includes(value) ? value : 'pending';
+    } catch (_) { return 'pending'; }
+  }
+  function setSwapAutoMark(mode) {
+    const next = SWAP_AUTO_MARK_MODES.includes(mode) ? mode : 'pending';
+    try { if (typeof GM_setValue === 'function') GM_setValue(SWAP_AUTO_MARK_KEY, next); } catch (_) {}
+    return next;
+  }
+
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
   // 事实（用户实测，2026-12）：同一账号、同一时刻，官方播放页能正常播放，
   // 而我们从 115.com 拼的裸 `/api/video/m3u8/{pickcode}.m3u8` 一直 911 / 403。
@@ -5492,8 +5509,31 @@
     return cell.index < session.layoutCount && (!session.focusSlotId || session.focusSlotId === cell.slotId);
   }
 
+  // 记录「全部换一批」中被换走的原视频及其快照，供事后按批次自动标记。
+  function collectSwapReplaced(session, cell) {
+    const job = session && session.autoMarkSwap;
+    if (!job || !job.active || Date.now() > job.until || !cell || cell.locked || !cell.item) return;
+    const key = itemKey(cell.item);
+    if (!key || job.collected.has(key) || job.consumed.has(key)) return;
+    const snapshot = favoriteSnapshotFromEntry({ item: {
+      ...cell.item,
+      path: cell.fullFilePath || cell.item.path,
+      pathSegments: cell.filePathSegments || cell.item.pathSegments
+    } }, session);
+    job.collected.set(key, { pickcode: key, snapshot });
+  }
+
+  function beginSwapAutoMark(session) {
+    if (!session) return;
+    if (getSwapAutoMark() === 'off') { session.autoMarkSwap = null; return; }
+    session.autoMarkSwap = {
+      active: true, until: Date.now() + 10000, collected: new Map(), consumed: new Set()
+    };
+  }
+
   function replaceCell(session, cell, item, loadDelayMs = 0) {
     if (session.closed || session.authBlocked || !item) return false;
+    collectSwapReplaced(session, cell);
     disposeCell(cell);
     cell.item = item;
     cell.timing = timingEnabled() ? { ...(candidateTimings.get(item) || {}), layout: session.layoutCount } : null;
@@ -5646,6 +5686,7 @@
     session.roundMessage = state.loading
       ? '当前目录视频读取中：' + state.folderPath
       : (state.readError ? '同目录读取异常：' + state.readError : '同目录随机播放：' + state.folderPath);
+    if (replaced > 0 && session.autoMarkSwap?.active) void flushSwapAutoMarks(session);
     scheduleRoundControls(session);    return replaced;
   }
 
@@ -5851,6 +5892,7 @@
       updateRoundControls(session);
       return;
     }
+    beginSwapAutoMark(session);
     targets.forEach(cell => state.pendingSlotIds.add(cell.slotId));
     const replaced = fillSameFolderCells(session, state);
     if (state.pendingSlotIds.size && !state.loading && state.randomEngine?.hasMore()) {
@@ -5859,6 +5901,7 @@
     session.roundMessage = state.loading && state.pendingSlotIds.size
       ? '已提交同目录换片请求，正在等待索引补充'
       : '已从同目录替换 ' + replaced + ' 格';
+    void flushSwapAutoMarks(session);
     updateRoundControls(session);
   }
 
@@ -5991,6 +6034,7 @@
       updateRoundControls(session);
       return;
     }
+    beginSwapAutoMark(session);
     let replaced = 0;
     let stagger = 0;
     for (const cell of targets) {
@@ -6006,6 +6050,7 @@
     session.roundMessage = replaced < targets.length
       ? '候选不足，已替换 ' + replaced + '/' + targets.length + ' 格'
       : (requestedCount > 0 ? '按设置替换 ' + replaced + ' 格' : '已替换 ' + replaced + ' 格');
+    void flushSwapAutoMarks(session);
     updateRoundControls(session);
     if (session.fullDiskSource) refillSessionFullDisk(session);
   }
@@ -6270,6 +6315,49 @@
         // 换片时发现候选已经用完：这时"已标记"已经不是重点，得告诉用户这批筛完了。
         if (cell.exhausted) showFavoriteFeedback(session, '本批已筛完 · 去「喜欢与不喜欢」清理待删');
       }
+    }
+  }
+
+  // 把「全部换一批」换走的视频按设置批次写入标记；已有标记（喜欢/不喜欢/待定）一律不覆盖。
+  // 同目录模式的异步补位可能在 10 秒内继续往 collected 里追加，所以按 consumed 增量消费。
+  async function flushSwapAutoMarks(session) {
+    const job = session && session.autoMarkSwap;
+    if (!job || !job.active) return;
+    const mode = getSwapAutoMark();
+    if (mode === 'off') {
+      if (Date.now() > job.until) session.autoMarkSwap = null;
+      return;
+    }
+    const pending = [...job.collected.entries()].filter(([key]) => !job.consumed.has(key));
+    if (!pending.length) {
+      if (Date.now() > job.until) session.autoMarkSwap = null;
+      return;
+    }
+    for (const [key] of pending) job.consumed.add(key);
+    const writable = pending.filter(([key]) =>
+      /^[a-z0-9]{6,64}$/.test(key) && !session.videoMarks.has(key));
+    if (!writable.length) return;
+    const batch = { id: session.batchId, at: session.batchAt || Date.now() };
+    let written = 0;
+    try {
+      for (const [key, record] of writable) {
+        if (session.closed) break;
+        await preferenceStore.setVideoMarks(session.accountId, [key], mode, record.snapshot, batch);
+        written++;
+      }
+      if (!session.closed && written) {
+        await refreshVideoMarks(session);
+        for (const [key] of writable) purgePickcodeFromPools(session, key);
+        const label = mode === 'dislike' ? '不喜欢' : '待定';
+        showFavoriteFeedback(session, '已自动把换走的 ' + written + ' 个视频标为「' + label +
+          '」，可在「喜欢与不喜欢」按批次取消或删除');
+      }
+      // 普通模式换片是同步完成的，消费完即收口，避免把用户随后手动换掉的片子也算进来；
+      // 同目录模式可能还在异步补位，保留窗口直到超时。
+      if (!(session.sameFolderMode && session.sameFolderMode.active)) job.active = false;
+    } catch (error) {
+      for (const [key] of writable) job.consumed.delete(key);
+      showFavoriteFeedback(session, '自动标记保存失败：' + String(error?.message || error), true);
     }
   }
 
@@ -7627,6 +7715,66 @@
     await removeVideoMarks(session, entries, '已取消全部 ' + entries.length + ' 个喜欢标记', '正在取消全部喜欢');
   }
 
+  // 三个页签通用的「取消所选批次」：只清标记，不碰网盘文件。
+  async function cancelSelectedMarkBatch(session) {
+    const tab = session.markTab === 'like' ? 'like'
+      : session.markTab === 'dislike' ? 'dislike' : 'pending';
+    if (tab === 'like') { await cancelLikeBatch(session); return; }
+    if (session.closed || session.markBusy) return;
+    const id = session.markBatchSelect ? session.markBatchSelect.value : '';
+    const entries = [...session.videoMarks.values()]
+      .filter(entry => entry.mark === tab && String(entry.batchId || '') === id);
+    if (!entries.length) return;
+    const label = likeBatchLabel({ id, at: Number(entries[0].batchAt || 0) }, session.batchId);
+    const name = tab === 'dislike' ? '不喜欢' : '待定';
+    if (!window.confirm('取消「' + label + '」的 ' + entries.length + ' 个' + name + '标记？\n\n' +
+        '只取消标记，网盘视频不会删除；取消后它们会重新进入随机播放。')) return;
+    await removeVideoMarks(session, entries, '已取消 ' + entries.length + ' 个' + name + '标记（' + label + '）',
+      '正在取消所选批次');
+  }
+
+  // 把所选批次的「待定 / 不喜欢」视频整批移入 115 回收站。
+  // 待定先转成不喜欢再走统一的回收站与空目录清理流程，口径与手动标记保持一致。
+  async function deleteSelectedMarkBatch(session) {
+    if (session.closed || session.markBusy) return;
+    const id = session.markBatchSelect ? session.markBatchSelect.value : '';
+    const entries = [...session.videoMarks.values()]
+      .filter(entry => (entry.mark === 'dislike' || entry.mark === 'pending') &&
+        String(entry.batchId || '') === id);
+    if (!entries.length) return;
+    session.markBatchChoice = id;
+    const label = likeBatchLabel({ id, at: Number(entries[0].batchAt || 0) }, session.batchId);
+    const pendingEntries = entries.filter(entry => entry.mark === 'pending');
+    const message = '将「' + label + '」的 ' + entries.length + ' 个视频移入 115 回收站？\n\n' +
+      (pendingEntries.length ? '其中 ' + pendingEntries.length + ' 个是自动标记的待定视频，会先转为不喜欢再删除。\n' : '') +
+      '删除后若所在文件夹已空，会一并清理空文件夹（顶层保留）。';
+    if (!window.confirm(message)) return;
+    if (pendingEntries.length) {
+      session.markBusy = true;
+      renderVideoMarks(session);
+      updateRoundControls(session);
+      try {
+        for (const entry of pendingEntries) {
+          if (session.closed) break;
+          await preferenceStore.setVideoMarks(session.accountId, [entry.pickcode], 'dislike', entry.snapshot,
+            { id: entry.batchId || session.batchId, at: entry.batchAt || Date.now() });
+        }
+        await refreshVideoMarks(session);
+      } catch (error) {
+        showVideoMarksError(session, error);
+        session.markBusy = false;
+        renderVideoMarks(session);
+        updateRoundControls(session);
+        return;
+      }
+      session.markBusy = false;
+    }
+    const fresh = [...session.videoMarks.values()].filter(entry =>
+      entry.mark === 'dislike' && String(entry.batchId || '') === id);
+    if (!fresh.length) return;
+    await recycleDislikedVideos(session, { entries: fresh, label: label + ' · ' + fresh.length + ' 个' });
+  }
+
   function recyclableVideoMark(entry) {
     const { id, parentId } = entry.snapshot || {};
     return entry.mark === 'dislike' && !entry.recyclePending && /^[1-9]\d*$/.test(String(id || '')) &&
@@ -7884,9 +8032,11 @@
     return result;
   }
 
-  async function recycleDislikedVideos(session) {
+  async function recycleDislikedVideos(session, options = {}) {
     if (session.closed || session.markBusy) return;
-    const dislikes = [...session.videoMarks.values()].filter(entry => entry.mark === 'dislike');
+    const scope = Array.isArray(options && options.entries) ? options.entries
+      : [...session.videoMarks.values()].filter(entry => entry.mark === 'dislike');
+    const dislikes = scope.filter(entry => entry.mark === 'dislike');
     const byId = new Map();
     for (const entry of dislikes) {
       if (!recyclableVideoMark(entry)) continue;
@@ -7895,9 +8045,10 @@
       byId.set(entry.snapshot.id, siblings);
     }
     if (!byId.size) return;
-    const skipCount = dislikes.filter(entry => !recyclableVideoMark(entry)).length;
+    const skipCount = scope.filter(entry => !recyclableVideoMark(entry)).length;
     const examples = [...byId.values()].slice(0, 3).map(entries => markedVideoName(entries[0])).join('\n');
-    if (!window.confirm('将 ' + byId.size + ' 个不喜欢的视频移入 115 回收站？\n\n' + examples +
+    const scopeLabel = options && options.label ? '「' + options.label + '」的 ' : '';
+    if (!window.confirm('将 ' + scopeLabel + byId.size + ' 个不喜欢的视频移入 115 回收站？\n\n' + examples +
         (byId.size > 3 ? '\n…' : '') +         (skipCount ? '\n\n有 ' + skipCount + ' 条信息不全或结果待核实的记录将保留。' : '') +
         '\n\n删除后若视频所在文件夹（含连续多级空文件夹）已变空，会一并移入回收站；顶层文件夹会保留。')) return;
     session.markBusy = true;
@@ -8094,7 +8245,18 @@
     const disliking = session.markTab === 'dislike';
     const pendingTab = session.markTab === 'pending';
     const entries = marks.filter(entry => entry.mark === session.markTab);
-    const batchLabels = liking ? renderLikeBatches(session, entries) : new Map();
+    const batchLabels = renderLikeBatches(session, entries);
+    session.markCancelBatchButton.textContent = '取消所选批次（' + entries.length + '）';
+    session.markCancelBatchButton.disabled = session.markBusy || !entries.length;
+    if (liking) {
+      session.markCancelAllLikesButton.textContent = '取消全部喜欢' + (entries.length ? ' ' + entries.length : '');
+      session.markCancelAllLikesButton.disabled = session.markBusy || !entries.length;
+      session.markCancelAllLikesButton.onclick = () => { void cancelAllLikes(session); };
+    } else {
+      session.markCancelAllLikesButton.textContent = '删除所选批次';
+      session.markCancelAllLikesButton.disabled = session.markBusy || !entries.some(recyclableVideoMark);
+      session.markCancelAllLikesButton.onclick = () => { void deleteSelectedMarkBatch(session); };
+    }
     session.markList.replaceChildren();
     if (!entries.length) session.markList.append(element('p', 'panel-empty', '清单为空'));
     for (const entry of entries) {
@@ -8104,7 +8266,7 @@
       const title = element('strong', 'favorite-name', name);
       title.title = name;
       const date = entry.updatedAt ? ' · ' + new Date(entry.updatedAt).toLocaleString() : '';
-      const batch = liking ? ' · ' + (batchLabels.get(String(entry.batchId || '')) || '未分批') : '';
+      const batch = ' · ' + (batchLabels.get(String(entry.batchId || '')) || '未分批');
       const meta = element('small', 'favorite-meta', markedVideoDirectory(entry) + date + batch +
         (entry.recyclePending ? ' · 回收站结果待核实' : ''));
       details.append(title, meta);
@@ -8126,7 +8288,7 @@
     }
     session.markRecycleButton.hidden = !disliking;
     session.markRecycleButton.disabled = session.markBusy || !entries.some(recyclableVideoMark);
-    session.markBatchRow.hidden = !liking;
+    session.markBatchRow.hidden = false;
     session.legacyFavoriteGroups.hidden = !liking;
   }
 
@@ -8172,15 +8334,15 @@
       }
     });
     session.markRecycleButton = addAction('批量移入 115 回收站', () => { void recycleDislikedVideos(session); }, 'mark-danger');
-    // 喜欢页签专用：按批次取消（一次多画面播放 = 一批），避免想撤掉刚点错的一批时只能逐个点。
+    // 三个标记页签通用：按批次取消或整批删除（一次多画面播放 = 一批）。
     session.markBatchRow = element('div', 'favorites-actions mark-batch-row');
     session.markBatchSelect = element('select', 'mark-batch-select');
-    session.markBatchSelect.setAttribute('aria-label', '选择要取消的喜欢标记批次');
+    session.markBatchSelect.setAttribute('aria-label', '选择要操作的标记批次');
     // 记住用户手动选过的批次，否则每次重渲染都会被"本次播放"抢回选中态
     session.markBatchSelect.onchange = () => { session.markBatchChoice = session.markBatchSelect.value; };
     session.markCancelBatchButton = element('button', 'toolbar-button', '取消所选批次');
     session.markCancelBatchButton.type = 'button';
-    session.markCancelBatchButton.onclick = () => { void cancelLikeBatch(session); };
+    session.markCancelBatchButton.onclick = () => { void cancelSelectedMarkBatch(session); };
     session.markCancelAllLikesButton = element('button', 'toolbar-button mark-danger', '取消全部喜欢');
     session.markCancelAllLikesButton.type = 'button';
     session.markCancelAllLikesButton.onclick = () => { void cancelAllLikes(session); };
@@ -8231,9 +8393,31 @@
       if (groups.open) void refreshFavoritesPanel(session);
     };
     session.legacyFavoriteGroups = groups;
+    const autoMarkRow = element('div', 'favorites-actions mark-automark-row');
+    autoMarkRow.append(element('span', '', '「全部换一批」自动标记：'));
+    session.swapAutoMarkSelect = element('select', 'mark-batch-select');
+    session.swapAutoMarkSelect.setAttribute('aria-label', '全部换一批时自动标记模式');
+    for (const [value, text] of [
+      ['off', '关闭'],
+      ['pending', '标为待定（安全，可取消/整批删除）'],
+      ['dislike', '标为不喜欢（直接进待清理）']
+    ]) {
+      const option = element('option', '', text);
+      option.value = value;
+      session.swapAutoMarkSelect.append(option);
+    }
+    session.swapAutoMarkSelect.value = getSwapAutoMark();
+    session.swapAutoMarkSelect.onchange = () => {
+      const mode = setSwapAutoMark(session.swapAutoMarkSelect.value);
+      showFavoriteFeedback(session, '已保存自动标记设置：' +
+        session.swapAutoMarkSelect.options[session.swapAutoMarkSelect.selectedIndex]?.textContent +
+        (mode === 'off' ? '' : '，下次「全部换一批」生效'));
+    };
+    autoMarkRow.append(session.swapAutoMarkSelect);
     const hint = element('small', 'favorite-message',
-      '标记即视为已处理：喜欢＝保留、不喜欢＝待清理、待定＝先放一放（既不保留也不清理）；三者都不再进入随机播放并自动换下一个，取消标记可让它回到抽取池。');
-    panel.append(heading, tabs, hint, actions, session.markBatchRow, session.markProgress,
+      '标记即视为已处理：喜欢＝保留、不喜欢＝待清理、待定＝先放一放（既不保留也不清理）；三者都不再进入随机播放并自动换下一个，取消标记可让它回到抽取池。' +
+      '自动标记只作用于换走的未锁定窗口，且不会覆盖已有标记；在本页按「本次播放」批次一键取消或整批删除。');
+    panel.append(heading, tabs, hint, autoMarkRow, actions, session.markBatchRow, session.markProgress,
       session.markList, session.markMessage, cleanupLogWrap, groups);
     renderVideoMarks(session);
     return panel;
@@ -10618,6 +10802,7 @@
         recentButton: null, recentPanel: null, recentClearButton: null, recentMessage: null, favoritesButton: null, favoritePanel: null,
         videoMarks: new Map(indexed.preferenceRecords.map(entry => [entry.pickcode, entry])),
         markTab: 'like', markBusy: false, markPanel: null, recycledVideoKeys: new Set(),
+        autoMarkSwap: null, swapAutoMarkSelect: null,
         favoriteList: null, favoriteMessage: null, favoriteSelectionLabel: null,
         favoriteFolderSelect: null, favoriteFolderNameInput: null, favoriteCreateButton: null,
         favoriteRenameButton: null, favoriteDeleteButton: null, favoriteTargetFolderSelect: null,
@@ -11339,6 +11524,8 @@
     .explore-scope-status{position:absolute;bottom:8px;left:8px;z-index:12;max-width:calc(100% - 16px);padding:5px 8px;border:1px solid #43586e;border-radius:6px;background:#0e1924e8;color:#dceaff;font:inherit;font-size:12px}
     .progress-status{bottom:38px;border-color:#3f6f5d;color:#c8f0df;font-weight:700}
     .mark-batch-row{flex-wrap:wrap}
+    .mark-automark-row{align-items:center}
+    .mark-automark-row>span{color:#a9c1dc;font-size:12px;white-space:nowrap}
     .mark-batch-select{min-width:0;flex:1 1 140px;padding:6px 8px;border:1px solid #43586e;border-radius:6px;background:#101c27;color:#dceaff;font:inherit;font-size:12px}
     .explore-full-disk-controls,.explore-quick-controls{display:grid;gap:12px}
     .explore-scope-picker[hidden],.explore-full-disk-controls[hidden],.explore-quick-controls[hidden],.full-disk-fields[hidden]{display:none!important}
