@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.58
+// @version      2.0.59
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.58';
+  const VERSION = '2.0.59';
 
   // 「全部换一批」自动标记模式：off=关闭 / pending=待定 / dislike=不喜欢。
   // 用 GM 存储（播放器界面偏好，跨账号共享），不进 IndexedDB 账号设置，避免动备份格式。
@@ -5512,7 +5512,9 @@
   // 记录「全部换一批」中被换走的原视频及其快照，供事后按批次自动标记。
   function collectSwapReplaced(session, cell) {
     const job = session && session.autoMarkSwap;
-    if (!job || !job.active || Date.now() > job.until || !cell || cell.locked || !cell.item) return;
+    // 同目录模式的窗口由补位完成事件关闭，不按经过时间截断，避免慢目录读取漏标。
+    const withinWindow = Boolean(job && job.state) || (job && Date.now() <= job.until);
+    if (!job || !job.active || !withinWindow || !cell || cell.locked || !cell.item) return;
     const key = itemKey(cell.item);
     if (!key || job.collected.has(key) || job.consumed.has(key)) return;
     const snapshot = favoriteSnapshotFromEntry({ item: {
@@ -5523,14 +5525,14 @@
     job.collected.set(key, { pickcode: key, snapshot });
   }
 
-  // 普通模式换片同步完成，1.5 秒兜底即可；同目录模式由补位完成事件主动收口，
-  // 10 秒只作为目录读取卡死时的硬上限，不再固定等满 10 秒。
+  // 普通模式换片同步完成，1.5 秒兜底即可；同目录模式的窗口只由补位完成事件关闭，
+  // 不设时间上限（ensureSameFolderCandidates 自带 MAX_CANDIDATES 与 abort/finally 兜底）。
   function beginSwapAutoMark(session) {
     if (!session) return;
     if (getSwapAutoMark() === 'off') { session.autoMarkSwap = null; return; }
     const state = session.sameFolderMode && session.sameFolderMode.active ? session.sameFolderMode : null;
     session.autoMarkSwap = {
-      active: true, until: Date.now() + (state ? 10000 : 1500), state,
+      active: true, until: Date.now() + 1500, state,
       collected: new Map(), consumed: new Set()
     };
   }
