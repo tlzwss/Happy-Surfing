@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.61
+// @version      2.0.62
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.61';
+  const VERSION = '2.0.62';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -5930,6 +5930,7 @@
       return;
     }
     beginSwapAutoMark(session, targets);
+    const originalItems = new Map(targets.map(cell => [cell, cell.item]));
     targets.forEach(cell => state.pendingSlotIds.add(cell.slotId));
     const replaced = fillSameFolderCells(session, state);
     if (state.pendingSlotIds.size && !state.loading && state.randomEngine?.hasMore()) {
@@ -5941,9 +5942,10 @@
     void flushSwapAutoMarks(session);
     const sameFolderIdle = !state.readPromise && !state.loading && !state.pendingSlotIds.size;
     if (sameFolderIdle) closeSwapAutoMarkIfIdle(session);
-    if (replaced === 0 && sameFolderIdle && state.readFinished) {
+    if (replaced < targets.length && sameFolderIdle && state.readFinished) {
       session.autoMarkSwap = null;
-      void autoMarkSwapExhausted(session, targets.filter(cell => cell.item));
+      const unreplaced = targets.filter(cell => cell.item && cell.item === originalItems.get(cell));
+      void autoMarkSwapExhausted(session, unreplaced);
     }
     updateRoundControls(session);
   }
@@ -6078,6 +6080,7 @@
       return;
     }
     beginSwapAutoMark(session, targets);
+    const originalItems = new Map(targets.map(cell => [cell, cell.item]));
     let replaced = 0;
     let stagger = 0;
     for (const cell of targets) {
@@ -6094,9 +6097,11 @@
       ? '候选不足，已替换 ' + replaced + '/' + targets.length + ' 格'
       : (requestedCount > 0 ? '按设置替换 ' + replaced + ' 格' : '已替换 ' + replaced + ' 格');
     void flushSwapAutoMarks(session);
-    if (replaced === 0 && !(session.fullDiskSource && session.fullDiskSource.pendingSwaps?.size)) {
+    // 部分替换时，没换走的窗口也要按自动标记档位处理，不能只标记换走的那一两个。
+    if (replaced < targets.length && !(session.fullDiskSource && session.fullDiskSource.pendingSwaps?.size)) {
       session.autoMarkSwap = null;
-      void autoMarkSwapExhausted(session, targets.filter(cell => cell.item));
+      const unreplaced = targets.filter(cell => cell.item && cell.item === originalItems.get(cell));
+      void autoMarkSwapExhausted(session, unreplaced);
     }
     updateRoundControls(session);
     if (session.fullDiskSource) refillSessionFullDisk(session);
@@ -6410,8 +6415,8 @@
     }
   }
 
-  // 候选池已抽完、换不出新视频时的兜底：把本次「全部换一批」目标窗口里仍未标记的视频
-  // 按当前自动标记档位写入标记并停下画面，避免「没换走就不标记、当前这批继续播放」。
+  // 候选不足、未能全部换走时的兜底：把本次「全部换一批」里没换走且仍未标记的视频
+  // 按当前自动标记档位写入标记并停下画面，避免「只标记了换走的几个、其余继续播放」。
   // 只写本地标记，不删网盘文件，也不覆盖已有标记。
   async function autoMarkSwapExhausted(session, targets) {
     const mode = getSwapAutoMark();
@@ -6444,9 +6449,9 @@
           purgePickcodeFromPools(session, entry.key);
           finishCellPlayback(session, entry.cell, '本批已筛完 · 已自动标为「' + label + '」');
         }
-        session.roundMessage = '本轮候选已抽完 · 已自动标记当前 ' + written + ' 个视频并停下画面';
+        session.roundMessage = '本轮候选已抽完 · 已自动标记未换走的 ' + written + ' 个视频并停下画面';
         updateRoundControls(session);
-        showFavoriteFeedback(session, '候选池已抽完，已自动把当前 ' + written + ' 个视频标为「' + label +
+        showFavoriteFeedback(session, '候选池已抽完，已自动把未换走的 ' + written + ' 个视频标为「' + label +
           '」并停下画面；可在「喜欢与不喜欢」按批次取消或整批删除');
       }
     } catch (error) {
