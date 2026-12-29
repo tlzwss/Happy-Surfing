@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.63
+// @version      2.0.64
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.63';
+  const VERSION = '2.0.64';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -10630,15 +10630,47 @@
     void refillFullDisk(source, resume);
   }
 
+  // 随机引擎的稀疏位置已抽完，但本范围仍有未标记视频时自动重开一轮。
+  // 每次 nextCandidate 都会消耗一个随机位置（即使抽到的是已标记/重复/不合条件的）；
+  // 加上 115 报告的 count 会波动，range 耗尽时仍可能有若干未处理视频没被抽到。
+  // 限制自动续轮次数，避免筛选条件把所有剩余视频都排除时无限空转。
+  const MAX_FULL_DISK_AUTO_RESTART = 2;
+  function fullDiskUnprocessedCount(session) {
+    const processed = session?.preferenceState?.excludedPickcodes?.size || 0;
+    const total = Math.max(Number(session?.candidateTotal) || 0, processed);
+    return Math.max(0, total - processed);
+  }
+  function shouldAutoRestartFullDiskRound(session) {
+    const source = session && session.fullDiskSource;
+    if (!source || !source.exhausted || source.accountChanged || source.error ||
+        session.closed || session.authBlocked || session.roundRefreshing ||
+        session.favoriteFolderPlayback?.active || session.sameFolderMode?.active) return false;
+    if ((session.autoRestartCount || 0) >= MAX_FULL_DISK_AUTO_RESTART) return false;
+    return fullDiskUnprocessedCount(session) > 0 && source.accepted > 0;
+  }
+  function autoRestartFullDiskRoundIfNeeded(session) {
+    if (!shouldAutoRestartFullDiskRound(session)) return false;
+    session.autoRestartCount = (session.autoRestartCount || 0) + 1;
+    const remaining = fullDiskUnprocessedCount(session);
+    restartFullDiskRound(session,
+      '本轮随机位置已抽完 · 已自动开启新一轮继续筛剩余 ' + remaining + ' 个', true);
+    return true;
+  }
+
   function queueFullDiskSwap(session, cell) {
-    const source = session.fullDiskSource;
-    if (!source || source.exhausted || source.accountChanged || session.favoriteFolderPlayback?.active || session.sameFolderMode?.active) return false;
+    let source = session.fullDiskSource;
+    if (!source || source.accountChanged || session.favoriteFolderPlayback?.active || session.sameFolderMode?.active) return false;
+    if (source.exhausted) {
+      if (!autoRestartFullDiskRoundIfNeeded(session)) return false;
+      source = session.fullDiskSource;
+    }
     source.pendingSwaps.set(cell, cell.generation);
     if (session.fullDiskSource) refillSessionFullDisk(session);
     return true;
   }
 
-  function restartFullDiskRound(session, message) {
+  function restartFullDiskRound(session, message, auto = false) {
+    if (!auto) session.autoRestartCount = 0;
     const previous = session.fullDiskSource;
     previous.controller.abort();
     const filters = session.filters;
@@ -10646,7 +10678,16 @@
     session.scan.scanId = session.fullDiskSource.taskId;    session.roundNumber++;
     session.failedCount = 0;
     session.failedPickcodes.clear();
-    session.cells.forEach(cell => { if (cell) cancelPendingSkip(cell); });
+    session.cells.forEach(cell => {
+      if (!cell) return;
+      cancelPendingSkip(cell);
+      if (cell.exhausted) {
+        cell.exhausted = false;
+        cell.userPaused = false;
+        cell.status.classList.remove('is-exhausted');
+        cell.quality.textContent = '';
+      }
+    });
     session.usedPickcodes = new Set(session.cells.filter(cell => cell?.item).map(cell => itemKey(cell.item)));
     session.availableItems = [];
     session.roundMessage = message || '已开始全盘新一轮';
