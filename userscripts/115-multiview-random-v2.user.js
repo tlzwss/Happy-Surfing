@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.62
+// @version      2.0.63
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.62';
+  const VERSION = '2.0.63';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -5531,23 +5531,35 @@
   }
 
   // cells 是本次「全部换一批」的目标窗口；scope 记住每格被换走前的 pickcode。
-  // 普通模式换片同步完成，1.5 秒兜底即可；同目录模式的窗口只由补位完成事件关闭，
-  // 不设时间上限（ensureSameFolderCandidates 自带 MAX_CANDIDATES 与 abort/finally 兜底）。
+  // 关键：全盘/文件夹随机探索与同目录模式都可能异步补位（queueFullDiskSwap /
+  // ensureSameFolderCandidates），因此不能等 replaceCell 时再收集——那样只有同步
+  // 换走的几格会被记录。这里在点击「全部换一批」当下就把全部目标窗口的原视频
+  // 预填进 collected，无论后续是同步替换还是异步补位，都会完整落进标记清单。
+  // 已有标记在 flushSwapAutoMarks 里跳过，不会覆盖；scope 仍保证其他换片路径不误标。
   function beginSwapAutoMark(session, cells) {
     if (!session) return;
     if (getSwapAutoMark() === 'off') { session.autoMarkSwap = null; return; }
     const state = session.sameFolderMode && session.sameFolderMode.active ? session.sameFolderMode : null;
     const scope = Array.isArray(cells) ? new Map() : null;
+    const collected = new Map();
     if (scope) {
       for (const cell of cells) {
         if (!cell || cell.locked || !cell.item) continue;
         const key = itemKey(cell.item);
-        if (key) scope.set(cell.slotId, key);
+        if (!key) continue;
+        scope.set(cell.slotId, key);
+        if (collected.has(key) || !/^[a-z0-9]{6,64}$/.test(key)) continue;
+        const snapshot = favoriteSnapshotFromEntry({ item: {
+          ...cell.item,
+          path: cell.fullFilePath || cell.item.path,
+          pathSegments: cell.filePathSegments || cell.item.pathSegments
+        } }, session);
+        collected.set(key, { pickcode: key, snapshot });
       }
     }
     session.autoMarkSwap = {
       active: true, until: Date.now() + 1500, state, scope,
-      collecting: true, collected: new Map(), consumed: new Set()
+      collecting: true, collected, consumed: new Set()
     };
   }
 
@@ -5930,7 +5942,6 @@
       return;
     }
     beginSwapAutoMark(session, targets);
-    const originalItems = new Map(targets.map(cell => [cell, cell.item]));
     targets.forEach(cell => state.pendingSlotIds.add(cell.slotId));
     const replaced = fillSameFolderCells(session, state);
     if (state.pendingSlotIds.size && !state.loading && state.randomEngine?.hasMore()) {
@@ -5940,13 +5951,7 @@
       ? '已提交同目录换片请求，正在等待索引补充'
       : '已从同目录替换 ' + replaced + ' 格';
     void flushSwapAutoMarks(session);
-    const sameFolderIdle = !state.readPromise && !state.loading && !state.pendingSlotIds.size;
-    if (sameFolderIdle) closeSwapAutoMarkIfIdle(session);
-    if (replaced < targets.length && sameFolderIdle && state.readFinished) {
-      session.autoMarkSwap = null;
-      const unreplaced = targets.filter(cell => cell.item && cell.item === originalItems.get(cell));
-      void autoMarkSwapExhausted(session, unreplaced);
-    }
+    if (!state.readPromise && !state.loading && !state.pendingSlotIds.size) closeSwapAutoMarkIfIdle(session);
     updateRoundControls(session);
   }
 
@@ -6080,7 +6085,6 @@
       return;
     }
     beginSwapAutoMark(session, targets);
-    const originalItems = new Map(targets.map(cell => [cell, cell.item]));
     let replaced = 0;
     let stagger = 0;
     for (const cell of targets) {
@@ -6097,12 +6101,6 @@
       ? '候选不足，已替换 ' + replaced + '/' + targets.length + ' 格'
       : (requestedCount > 0 ? '按设置替换 ' + replaced + ' 格' : '已替换 ' + replaced + ' 格');
     void flushSwapAutoMarks(session);
-    // 部分替换时，没换走的窗口也要按自动标记档位处理，不能只标记换走的那一两个。
-    if (replaced < targets.length && !(session.fullDiskSource && session.fullDiskSource.pendingSwaps?.size)) {
-      session.autoMarkSwap = null;
-      const unreplaced = targets.filter(cell => cell.item && cell.item === originalItems.get(cell));
-      void autoMarkSwapExhausted(session, unreplaced);
-    }
     updateRoundControls(session);
     if (session.fullDiskSource) refillSessionFullDisk(session);
   }
