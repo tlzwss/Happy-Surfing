@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.64
+// @version      2.0.65
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.64';
+  const VERSION = '2.0.65';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -7701,9 +7701,14 @@
     // 按"已完成条数"的平均耗时估算剩余时间，样本不足时先不给，免得一开始报个离谱的数字。
     const eta = done >= 3 && done < total ? formatEtaText(elapsed / done * (total - done)) : '';
     const extra = options.note ? ' · ' + options.note : '';
+    // 阶段切换（如从删视频转到清目录）时 done 会先满格，但整个任务还没结束，
+    // 必须显式传 finished:false，避免提前显示「已完成」误导用户。
+    const finished = options.finished !== false;
+    const tail = !finished
+      ? (done >= total ? ' · 收尾中…' : (eta ? ' · 预计还需 ' + eta : ''))
+      : (done >= total ? ' · 已完成' : (eta ? ' · 预计还需 ' + eta : ''));
     session.markProgressText.textContent = label + ' · 已处理 ' + done + ' / ' + total +
-      '（剩 ' + Math.max(0, total - done) + '）' + extra +
-      (done >= total ? ' · 已完成' : eta ? ' · 预计还需 ' + eta : '');
+      '（剩 ' + Math.max(0, total - done) + '）' + extra + tail;
   }
 
   function hideMarkProgress(session) {
@@ -7981,6 +7986,17 @@
     const result = { removed: 0, failed: 0, error: '' };
     const log = [];
     let step = 0;
+    let checked = 0;
+    let queue = [];
+    const report = async phase => {
+      if (typeof options.onProgress !== 'function') return;
+      try {
+        await options.onProgress({
+          checked, removed: result.removed, failed: result.failed,
+          pending: queue.length, phase: phase || ''
+        });
+      } catch (_) { /* 进度回调失败不能影响清理 */ }
+    };
     const addLog = line => { if (log.length < 400) log.push(line); };
     const wait = typeof options.wait === 'function'
       ? options.wait
@@ -8026,7 +8042,7 @@
     }
     rawQueue.sort((a, b) => b.depth - a.depth);
     const skippedProtected = rawQueue.filter(item => protectedIds.has(item.folderId));
-    const queue = rawQueue.filter(item => !protectedIds.has(item.folderId));
+    queue = rawQueue.filter(item => !protectedIds.has(item.folderId));
     const pending = new Set(queue.map(item => item.folderId));
     addLog('初始待检查目录（按嵌套从深到浅）：' +
       queue.map(item => item.folderId + '(深度' + item.depth + ')').join(', '));
@@ -8048,6 +8064,8 @@
       const { folderId, hintParentId, parentMap, chain, source } = queue.shift();
       pending.delete(folderId);
       step++;
+      checked++;
+      await report('正在检查目录');
       const tag = '[' + step + '] ' + folderId + '（' + (source === 'cascade' ? '级联' : '初始') + '）';
       if (gone.has(folderId)) { addLog(tag + ' 已删除过，跳过'); continue; }
       if (chain.has(folderId)) { addLog(tag + ' 检测到循环，跳过'); continue; }
@@ -8064,6 +8082,7 @@
           for (const delay of recheckDelays) {
             if (session.closed) break;
             await wait(delay);
+            await report('等待列表刷新');
             state = await readFolderState(folderId);
             addLog(tag + ' 等待 ' + delay + 'ms 后重查：' + describe(state));
             if (state.empty || !isOnlyRemoved(state)) break;
@@ -8086,6 +8105,7 @@
             const delay = busyDelays[deleteAttempt++];
             addLog(tag + ' 115提示删除尚未完成，等待 ' + delay + 'ms 后重试（第 ' + deleteAttempt + ' 次）：' + msg.slice(0, 100));
             await wait(delay);
+            await report('等待 115 删除任务');
           }
         }
         result.removed++;
@@ -8093,6 +8113,7 @@
         removedIds.add(folderId);
         addLog(tag + ' 已移入回收站（上级 ' + parentId + '，来源：' +
           (fromApi ? '接口' : (fromMap ? '快照' : '元数据')) + '）');
+        await report('已移入回收站');
         // 本目录刚被清空移走，它的上级目录可能也随之变空，继续向上检查。
         // 只沿“刚删掉子目录”的分支上探：非空目录不会入队，根目录（parentId=0）不入队。
         if (protectedIds.has(parentId)) {
@@ -8119,6 +8140,7 @@
         result.failed++;
         result.error = String(error && error.message || error);
         addLog(tag + ' 失败：' + result.error.slice(0, 200));
+        await report('目录检查失败');
         if ((error && error.outcomeUnknown) || /911|验证/.test(result.error)) halted = true;
       }
     }
@@ -8126,6 +8148,8 @@
       (result.error ? '（' + result.error + '）' : ''));
     addLog('剩余待处理队列=' + queue.map(item => item.folderId).join(','));
     Object.defineProperty(result, 'log', { value: log, enumerable: false });
+    Object.defineProperty(result, 'checked', { value: checked, enumerable: false });
+    await report('结束');
     return result;
   }
 
@@ -8159,7 +8183,7 @@
     const protectedFolders = protectedFolderIds(session);
     let batchError = null;
     try {
-      updateMarkProgress(session, { done: 0, total, label: '正在移入 115 回收站', startedAt });
+      updateMarkProgress(session, { done: 0, total, label: '正在移入 115 回收站', startedAt, finished: false });
       for (const entries of byId.values()) {
         if (session.closed) break;
         const entry = entries[0];
@@ -8201,7 +8225,8 @@
         }
         updateMarkProgress(session, {
           done: succeeded, total, label: '正在移入 115 回收站', startedAt,
-          note: skipCount ? '另有 ' + skipCount + ' 条信息不全的记录会保留' : ''
+          note: skipCount ? '另有 ' + skipCount + ' 条信息不全的记录会保留' : '',
+          finished: false
         });
         await yieldToUi();
       }
@@ -8210,14 +8235,30 @@
     }
     let cleanup = { removed: 0, failed: 0, error: '' };
     if (touchedFolders.size) {
+      const cleanupInitial = Math.max(1, touchedFolders.size);
+      const renderCleanupProgress = info => {
+        const checked = Number(info.checked) || 0;
+        const pending = Number(info.pending) || 0;
+        const folderTotal = Math.max(cleanupInitial, checked + pending);
+        const removed = Number(info.removed) || 0;
+        const extra = '已删除 ' + removed + ' 个' +
+          (info.failed ? ' · 失败 ' + info.failed + ' 个' : '') +
+          (info.phase ? ' · ' + info.phase : '');
+        updateMarkProgress(session, {
+          done: Math.min(checked, folderTotal), total: folderTotal,
+          label: '正在清理空文件夹', note: extra, startedAt, finished: false
+        });
+        session.markMessage.textContent = '正在清理空文件夹 · 已检查 ' + checked + ' / ' + folderTotal +
+          ' 个目录（' + extra + '）';
+      };
       try {
         if (!batchError) {
-          updateMarkProgress(session, { done: succeeded, total, label: '正在清理空文件夹', startedAt });
-          session.markMessage.textContent = '正在检查视频所在文件夹是否已空…';
+          renderCleanupProgress({ checked: 0, pending: touchedFolders.size, removed: 0, failed: 0, phase: '准备检查' });
           await yieldToUi();
         }
         cleanup = await cleanupEmptyParentFolders(session, touchedFolders, protectedFolders, {
-          removedIds: removedVideoIds
+          removedIds: removedVideoIds,
+          onProgress: batchError ? null : renderCleanupProgress
         });
       } catch (error) {
         cleanup = { removed: 0, failed: 1, error: String(error && error.message || error) };
@@ -8239,11 +8280,15 @@
         session.markCleanupCopy.parentElement.hidden = !session.lastCleanupLog.length;
       }
     }
+    const cleanupChecked = Number(cleanup.checked) || 0;
     const cleanupNote = cleanup.removed || cleanup.failed
-      ? '；一并清理空文件夹 ' + cleanup.removed + ' 个' +
+      ? '；已检查 ' + cleanupChecked + ' 个目录，一并清理空文件夹 ' + cleanup.removed + ' 个' +
         (cleanup.failed ? '，' + cleanup.failed + ' 个清理失败：' + cleanup.error : '') +
         (session.lastCleanupLog.length ? '（下方有清理日志可复制）' : '')
-      : (session.lastCleanupLog.length ? '；空文件夹已检查，完整日志见下方' : '');
+      : ((cleanupChecked || session.lastCleanupLog.length)
+          ? '；已检查 ' + cleanupChecked + ' 个目录，没有可清理的空文件夹' +
+            (session.lastCleanupLog.length ? '（完整日志见下方）' : '')
+          : '');
     session.markMessage.textContent = batchError
       ? '批量操作已暂停，已移入 ' + succeeded + ' 个视频。' + String(batchError?.message || batchError) + cleanupNote
       : '已移入 115 回收站 ' + succeeded + ' 个视频' +
@@ -10446,6 +10491,25 @@
         if (item) {
           source.pendingSwaps.delete(cell);
           replaceCell(session, cell, item);
+        } else if (waiting) {
+          // 已标记/换片却补不到候选：必须暂停这一格，不能只写提示让旧视频继续循环播放。
+          const stillFetching = Boolean(source.refilling || source.retryTimer);
+          const stopped = source.exhausted || source.limited || source.error || source.accountChanged;
+          if (!stopped || stillFetching) {
+            cell.userPaused = true;
+            try { cell.video.pause(); } catch (_) { /* 暂停失败不影响提示 */ }
+            setStatus(cell, stillFetching ? fullDiskStateLabel(source) + '…'
+              : '本批暂无更多候选 · 已暂停，可继续抽取或调整筛选');
+            updateCellControls(session, cell);
+          } else {
+            source.pendingSwaps.delete(cell);
+            const reason = source.error ? '本批没有候选 · ' + source.error
+              : source.limited ? '本批没有候选 · 已暂停，可继续抽取或调整筛选'
+                : '本批已筛完 · 没有更多视频了';
+            finishCellPlayback(session, cell, reason);
+            session.roundMessage = exhaustedRoundMessage(session);
+            scheduleRoundControls(session);
+          }
         } else {
           setStatus(cell, source.error || (source.refilling || source.retryTimer ? fullDiskStateLabel(source) + '…'
             : source.exhausted ? '本轮暂无其他符合条件的视频，可调整筛选'
@@ -10669,6 +10733,23 @@
     return true;
   }
 
+  // 之前因「本批没有候选」被暂停的窗口，在手动继续抽取时重新挂入补位队列。
+  function reviveExhaustedFullDiskCells(session) {
+    const source = session && session.fullDiskSource;
+    if (!source) return 0;
+    let revived = 0;
+    for (const cell of session.cells) {
+      if (!cell || !cell.exhausted || cell.locked || cell.deleting) continue;
+      cell.exhausted = false;
+      cell.userPaused = false;
+      cell.status.classList.remove('is-exhausted');
+      cell.quality.textContent = '';
+      if (cell.item) source.pendingSwaps.set(cell, cell.generation);
+      revived++;
+    }
+    return revived;
+  }
+
   function restartFullDiskRound(session, message, auto = false) {
     if (!auto) session.autoRestartCount = 0;
     const previous = session.fullDiskSource;
@@ -10686,6 +10767,7 @@
         cell.userPaused = false;
         cell.status.classList.remove('is-exhausted');
         cell.quality.textContent = '';
+        if (cell.item) session.fullDiskSource.pendingSwaps.set(cell, cell.generation);
       }
     });
     session.usedPickcodes = new Set(session.cells.filter(cell => cell?.item).map(cell => itemKey(cell.item)));
@@ -10780,6 +10862,7 @@
   }
   async function startFullDiskExplore() {
     if (active?.fullDiskSource) {
+      reviveExhaustedFullDiskCells(active);
       refillSessionFullDisk(active, true);
       return;
     }
