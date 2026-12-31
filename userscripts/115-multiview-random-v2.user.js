@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.65
+// @version      2.0.66
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.65';
+  const VERSION = '2.0.66';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -10478,6 +10478,29 @@
     if (!session) return;
     session.candidateTotal = source.count ?? 0;
     session.roundPoolSize = source.accepted;
+    if (session.fullDiskSwapWaiters?.length) syncFullDiskSwapWaiters(session, source);
+    // 按补位请求的先后顺序把已抽到的候选交给排队窗口，避免一次到位多批候选时按格子索引乱序播放。
+    if (session.fullDiskSwapWaiters?.length && !session.authBlocked &&
+        !session.favoriteFolderPlayback?.active && !session.sameFolderMode?.active) {
+      const waiters = session.fullDiskSwapWaiters;
+      while (waiters.length) {
+        const entry = waiters[0];
+        const cell = entry.cell;
+        if (!isFullDiskSwapWaiterValid(session, cell) || cell.generation !== entry.generation) {
+          waiters.shift();
+          source.pendingSwaps.delete(cell);
+          continue;
+        }
+        if (source.pendingSwaps.get(cell) !== cell.generation) {
+          source.pendingSwaps.set(cell, cell.generation);
+        }
+        const item = collectNextItem(session);
+        if (!item) break;
+        source.pendingSwaps.delete(cell);
+        replaceCell(session, cell, item);
+        waiters.shift();
+      }
+    }
     if (!session.authBlocked && !session.favoriteFolderPlayback?.active && !session.sameFolderMode?.active) {
       for (const cell of session.cells) {
         if (!cell || cell.index >= session.layoutCount || cell.locked || cell.deleting) {
@@ -10491,6 +10514,7 @@
         if (item) {
           source.pendingSwaps.delete(cell);
           replaceCell(session, cell, item);
+          if (session.fullDiskSwapWaiters?.length) advanceFullDiskSwapWaiters(session, source, cell, false);
         } else if (waiting) {
           // 已标记/换片却补不到候选：必须暂停这一格，不能只写提示让旧视频继续循环播放。
           const stillFetching = Boolean(source.refilling || source.retryTimer);
@@ -10507,6 +10531,7 @@
               : source.limited ? '本批没有候选 · 已暂停，可继续抽取或调整筛选'
                 : '本批已筛完 · 没有更多视频了';
             finishCellPlayback(session, cell, reason);
+            if (session.fullDiskSwapWaiters?.length) advanceFullDiskSwapWaiters(session, source, cell, true);
             session.roundMessage = exhaustedRoundMessage(session);
             scheduleRoundControls(session);
           }
@@ -10721,6 +10746,56 @@
     return true;
   }
 
+  // 全盘补位串行化：按请求先后维护 session.fullDiskSwapWaiters（{cell, generation}），
+  // 任一时刻只让队首进入 source.pendingSwaps 负责轮询/抽取；其余窗口直接暂停排队，
+  // 等队首出结果后再按先后顺序逐个接管候选，避免 9 个画面同时轮询、各自报「已筛完」。
+  function isFullDiskSwapWaiterValid(session, cell) {
+    return Boolean(cell && session?.fullDiskSource && !session.closed &&
+      !cell.locked && !cell.deleting && !cell.exhausted && cell.index < session.layoutCount);
+  }
+  function syncFullDiskSwapWaiters(session, source) {
+    const waiters = session.fullDiskSwapWaiters;
+    if (!waiters || !waiters.length) return null;
+    const valid = waiters.filter(entry => isFullDiskSwapWaiterValid(session, entry.cell) &&
+      entry.cell.generation === entry.generation);
+    if (valid.length !== waiters.length) {
+      for (const entry of waiters) {
+        if (!valid.includes(entry)) source.pendingSwaps.delete(entry.cell);
+      }
+      session.fullDiskSwapWaiters = valid;
+    }
+    const leader = valid[0]?.cell || null;
+    for (const cell of [...source.pendingSwaps.keys()]) {
+      if (cell !== leader) source.pendingSwaps.delete(cell);
+    }
+    if (leader) source.pendingSwaps.set(leader, leader.generation);
+    return leader;
+  }
+  // 队首出结果后交接下一位；已确认筛完时按队列顺序把剩余窗口一并收尾，不再重复轮询。
+  function advanceFullDiskSwapWaiters(session, source, doneCell, exhausted = false) {
+    const waiters = session.fullDiskSwapWaiters;
+    if (!waiters || !waiters.length) return null;
+    const idx = waiters.findIndex(entry => entry.cell === doneCell);
+    if (idx >= 0) waiters.splice(idx, 1);
+    const reason = exhausted ? exhaustedRoundMessage(session) : '';
+    while (waiters.length) {
+      const entry = waiters.shift();
+      const cell = entry.cell;
+      if (!isFullDiskSwapWaiterValid(session, cell) || cell.generation !== entry.generation) {
+        source.pendingSwaps.delete(cell);
+        continue;
+      }
+      if (exhausted) {
+        source.pendingSwaps.delete(cell);
+        finishCellPlayback(session, cell, reason);
+        continue;
+      }
+      source.pendingSwaps.set(cell, cell.generation);
+      return cell;
+    }
+    return null;
+  }
+
   function queueFullDiskSwap(session, cell) {
     let source = session.fullDiskSource;
     if (!source || source.accountChanged || session.favoriteFolderPlayback?.active || session.sameFolderMode?.active) return false;
@@ -10728,8 +10803,20 @@
       if (!autoRestartFullDiskRoundIfNeeded(session)) return false;
       source = session.fullDiskSource;
     }
-    source.pendingSwaps.set(cell, cell.generation);
-    if (session.fullDiskSource) refillSessionFullDisk(session);
+    const waiters = session.fullDiskSwapWaiters || (session.fullDiskSwapWaiters = []);
+    if (!waiters.some(entry => entry.cell === cell)) {
+      waiters.push({ cell, generation: cell.generation });
+    }
+    const leader = syncFullDiskSwapWaiters(session, source);
+    if (leader === cell) {
+      if (session.fullDiskSource) refillSessionFullDisk(session);
+      return true;
+    }
+    // 非队首：先暂停当前视频，不触发任何轮询或抽取请求。
+    cell.userPaused = true;
+    try { cell.video.pause(); } catch (_) { /* 暂停失败不影响排队 */ }
+    setStatus(cell, '已暂停 · 等待前面窗口出结果后按顺序播放');
+    updateCellControls(session, cell);
     return true;
   }
 
@@ -10738,13 +10825,20 @@
     const source = session && session.fullDiskSource;
     if (!source) return 0;
     let revived = 0;
+    const waiters = session.fullDiskSwapWaiters;
     for (const cell of session.cells) {
       if (!cell || !cell.exhausted || cell.locked || cell.deleting) continue;
       cell.exhausted = false;
       cell.userPaused = false;
       cell.status.classList.remove('is-exhausted');
       cell.quality.textContent = '';
-      if (cell.item) source.pendingSwaps.set(cell, cell.generation);
+      if (cell.item) {
+        if (waiters && waiters.length) {
+          if (!waiters.some(entry => entry.cell === cell)) waiters.push({ cell, generation: cell.generation });
+        } else {
+          source.pendingSwaps.set(cell, cell.generation);
+        }
+      }
       revived++;
     }
     return revived;
@@ -10767,7 +10861,15 @@
         cell.userPaused = false;
         cell.status.classList.remove('is-exhausted');
         cell.quality.textContent = '';
-        if (cell.item) session.fullDiskSource.pendingSwaps.set(cell, cell.generation);
+        if (cell.item) {
+          const waiters = session.fullDiskSwapWaiters;
+          if (waiters && waiters.length) {
+            if (!waiters.some(entry => entry.cell === cell)) waiters.push({ cell, generation: cell.generation });
+            if (waiters[0].cell === cell) session.fullDiskSource.pendingSwaps.set(cell, cell.generation);
+          } else {
+            session.fullDiskSource.pendingSwaps.set(cell, cell.generation);
+          }
+        }
       }
     });
     session.usedPickcodes = new Set(session.cells.filter(cell => cell?.item).map(cell => itemKey(cell.item)));
