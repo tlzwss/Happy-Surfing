@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.72
+// @version      2.0.73
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.72';
+  const VERSION = '2.0.73';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -2779,6 +2779,23 @@
     const next = SWAP_AUTO_MARK_MODES.includes(mode) ? mode : 'off';
     try { if (typeof GM_setValue === 'function') GM_setValue(SWAP_AUTO_MARK_KEY, next); } catch (_) {}
     return next;
+  }
+
+  // 2.0.73：记住「115.com 裸 m3u8 被 403 拒绝」一段时间，避免每次刷新页面都先白打
+  // GM + 页面两条 403 再降级（省 115 服务器请求，也省降级等待）。顶栏「🌐 官方链路」
+  // 可随时手动切回原路径并清除记忆。
+  const OFFICIAL_LINK_UNTIL_KEY = 'mv_official_link_until';
+  const OFFICIAL_LINK_HOLD_MS = 30 * 60 * 1000;
+  function shouldStartOfficialLink() {
+    try {
+      return Number(typeof GM_getValue === 'function' ? GM_getValue(OFFICIAL_LINK_UNTIL_KEY, 0) : 0) > Date.now();
+    } catch (_) { return false; }
+  }
+  function rememberOfficialLinkNeeded() {
+    try { if (typeof GM_setValue === 'function') GM_setValue(OFFICIAL_LINK_UNTIL_KEY, Date.now() + OFFICIAL_LINK_HOLD_MS); } catch (_) {}
+  }
+  function clearOfficialLinkMemory() {
+    try { if (typeof GM_setValue === 'function') GM_setValue(OFFICIAL_LINK_UNTIL_KEY, 0); } catch (_) {}
   }
 
   // ── 115vod.com（官方播放页）分支：不干别的，只把"它自己请求了什么"记下来 ──────
@@ -3951,17 +3968,102 @@
     return null;
   }
 
+  // 2.0.73：官方取流信息缓存。/webapi/files/video 每次返回完整元数据 + 签名 download_url，
+  // 是官方链路下最主要的控制面请求。按 pickcode 在签名有效期内复用，命中时免排队直接起播，
+  // 同时把同一 pickcode 的并发请求合并成一次，减少 115 官方服务器开销且不影响播放性能。
+  const VOD_SOURCE_CACHE_LIMIT = 400;
+  const VOD_SOURCE_TTL_FALLBACK_MS = 10 * 60 * 1000;
+  const VOD_SOURCE_EXPIRY_MARGIN_MS = 60 * 1000;
+  const vodSourceCache = new Map();
+  const vodSourceInflight = new Map();
+  const vodCacheStats = { hits: 0, misses: 0 };
+
+  function vodSourceKey(pickcode) {
+    return String(pickcode || '').trim().toLowerCase();
+  }
+
+  function vodSourceExpiryFromUrl(url) {
+    try {
+      const t = Number(new URL(url).searchParams.get('t'));
+      // 115 的 t 是秒级 Unix 时间戳（签名过期时刻）；兼容毫秒级形态
+      if (Number.isFinite(t) && t > 0) {
+        const ms = t < 1e12 ? t * 1000 : t;
+        return Math.min(ms - VOD_SOURCE_EXPIRY_MARGIN_MS, Date.now() + 24 * 60 * 60 * 1000);
+      }
+    } catch (_) { /* 忽略非法 URL */ }
+    return Date.now() + VOD_SOURCE_TTL_FALLBACK_MS;
+  }
+
+  function peekVodSource(pickcode) {
+    const key = vodSourceKey(pickcode);
+    if (!key) return null;
+    const entry = vodSourceCache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      vodSourceCache.delete(key);
+      return null;
+    }
+    vodSourceCache.delete(key);
+    vodSourceCache.set(key, entry);   // LRU：最近命中的放队尾
+    return { ...entry.source };
+  }
+
+  function invalidateVodSource(pickcode) {
+    const key = vodSourceKey(pickcode);
+    if (key) vodSourceCache.delete(key);
+  }
+
+  function rememberVodSource(pickcode, source) {
+    const key = vodSourceKey(pickcode);
+    if (!key || !source || !source.url) return;
+    const expiresAt = vodSourceExpiryFromUrl(source.url);
+    if (expiresAt <= Date.now()) return;
+    vodSourceCache.delete(key);
+    vodSourceCache.set(key, { source: { ...source }, expiresAt });
+    while (vodSourceCache.size > VOD_SOURCE_CACHE_LIMIT) {
+      const oldest = vodSourceCache.keys().next().value;
+      vodSourceCache.delete(oldest);
+    }
+  }
+
+  function vodAbortError() {
+    const error = new Error('已关闭播放器');
+    error.name = 'AbortError';
+    return error;
+  }
+
   async function resolveVodPlaySource(pickcode, signal, timeout = 15000) {
     const code = String(pickcode || '').trim();
     if (!code) throw new Error('没有可用的 pickcode，无法走官方页取流');
-    const result = await gmVodText(vodFileApiUrl(code), signal, timeout, '官方页取流信息');
-    const source = parseVodPlaySource(result.text);
-    if (!source) {
-      const error = new Error('官方页未返回可用播放地址（该视频可能尚未转码或无播放权限）');
-      error.httpStatus = 200;
-      throw error;
+    const key = vodSourceKey(code);
+    const cached = peekVodSource(key);
+    if (cached) {
+      vodCacheStats.hits++;
+      return cached;
     }
-    return source;
+    // 并发去重：不绑定单个格子的 signal，避免一个格子换片把别人共用的请求也取消掉；
+    // 调用者各自检查自己的 signal，避免在已关闭/已换片的格子上起播。
+    let pending = vodSourceInflight.get(key);
+    if (!pending) {
+      vodCacheStats.misses++;
+      pending = (async () => {
+        const result = await gmVodText(vodFileApiUrl(code), undefined, timeout, '官方页取流信息');
+        const source = parseVodPlaySource(result.text);
+        if (!source) {
+          const error = new Error('官方页未返回可用播放地址（该视频可能尚未转码或无播放权限）');
+          error.httpStatus = 200;
+          throw error;
+        }
+        rememberVodSource(code, source);
+        return source;
+      })();
+      vodSourceInflight.set(key, pending);
+      const clear = () => { if (vodSourceInflight.get(key) === pending) vodSourceInflight.delete(key); };
+      pending.then(clear, clear);
+    }
+    const source = await pending;
+    if (signal?.aborted) throw vodAbortError();
+    return { ...source };
   }
 
   // HLS.js的可替换加载器：跨域回退时覆盖播放列表、分片、密钥和字节范围请求。
@@ -5552,6 +5654,7 @@
       'UA: ' + navigator.userAgent,
       '诊断 pickcode: ' + pickcode + (session.captchaPickcode ? '（当前受阻）' : '（最近失败）'),
       '当前取流链路: ' + (session.officialLinkMode ? '官方页链路（115vod.com）' : '115.com 裸 m3u8（403 自动切官方）'),
+      '官方取流缓存: 命中 ' + vodCacheStats.hits + ' 次 / 实际请求 ' + vodCacheStats.misses + ' 次（播放链路，签名有效期内复用）',
       ''
     ];
     // ① 官方页自己的证据置顶：这是唯一"不用推断"的东西。
@@ -5920,11 +6023,16 @@
     session.abort.signal.addEventListener('abort', abortOnClose, { once: true });
     try {
       timingMark(cell, 't2');
-      await playlistSlot();   // 排队：一次只让一个取流请求出去
-      if (session.closed || cell.failed) return;   // 排队期间被关掉/换片，就别发了
+      // 2.0.73：官方链路命中缓存时无需向 115 发请求，直接起播、不占排队名额
+      const cached = session.officialLinkMode ? peekVodSource(item.pickcode) : null;
+      if (cached) vodCacheStats.hits++;
+      if (!cached) {
+        await playlistSlot();   // 排队：一次只让一个取流请求出去
+        if (session.closed || cell.failed) return;   // 排队期间被关掉/换片，就别发了
+      }
       let source;
       if (session.officialLinkMode) {
-        source = await resolveVodPlaySource(item.pickcode, controller.signal);
+        source = cached || await resolveVodPlaySource(item.pickcode, controller.signal);
       } else {
         // 2.0.70：GM 优先（与原始 v2.0.24 一致），GM 失败时由 requestText 回退页面通道一次。
         const result = await requestText(m3u8StreamUrl(item.pickcode), controller.signal, 20000, '获取播放列表');
@@ -5941,6 +6049,7 @@
       if (Number(failure.httpStatus) === 403 && !session.officialLinkMode &&
           !session.closed && generation === cell.generation && cell.item === item) {
         session.officialLinkMode = true;
+        rememberOfficialLinkNeeded();
         session.roundMessage = '115.com 裸 m3u8 返回 403，已自动切换官方页取流链路';
         try {
           const source = await resolveVodPlaySource(item.pickcode, controller.signal);
@@ -9611,6 +9720,8 @@
       if (!session.closed && !cell.failed) setStatus(cell, '正在缓冲…');
     });
     video.addEventListener('error', () => {
+      // 2.0.73：直链过期/被拒时主动清掉该 pickcode 的缓存，让重试能重新向官方接口取新签名
+      if (cell.item) invalidateVodSource(cell.item.pickcode);
       if (!session.closed && !cell.failed && !cell.hls && video.getAttribute('src')) {
         failCell(session, cell, '浏览器播放失败（媒体错误 ' + (video.error?.code || '未知') + '）');
       }
@@ -11650,7 +11761,7 @@
         toolsButton: null, toolsTabButtons: {}, activeToolTab: null, exitButton: null,
         mainSlotId: null, secondaryMainSlotId: null, focusSlotId: null, selectedSlotId: 'slot-1',
         layoutButtons: [], layoutModeSelect: null, dualSmallCountSelect: null, aspectModeSelect: null, endModeSelect: null,
-        audioSourceSelect: null, pauseAllButton: null, layoutPickerMenu: null, layoutPickerButton: null,        roundStatus: null, infoText: null, description: null, versionBadge: null, diagCopyButton: null, officialLinkButton: null, officialLinkMode: false, swapAllButton: null, newRoundButton: null,
+        audioSourceSelect: null, pauseAllButton: null, layoutPickerMenu: null, layoutPickerButton: null,        roundStatus: null, infoText: null, description: null, versionBadge: null, diagCopyButton: null, officialLinkButton: null, officialLinkMode: shouldStartOfficialLink(), swapAllButton: null, newRoundButton: null,
         filterToggleButton: null, filterPanel: null, filterInputs: null, filterMessage: null,
         recentButton: null, recentPanel: null, recentClearButton: null, recentMessage: null, favoritesButton: null, favoritePanel: null,
         videoMarks: new Map(indexed.preferenceRecords.map(entry => [entry.pickcode, entry])),
@@ -12057,6 +12168,7 @@
         event.preventDefault();
         event.stopPropagation();
         session.officialLinkMode = !session.officialLinkMode;
+        if (session.officialLinkMode) rememberOfficialLinkNeeded(); else clearOfficialLinkMemory();
         session.roundMessage = session.officialLinkMode
           ? '已启用官方页取流链路（115vod.com）'
           : '已切回 115.com 裸 m3u8 取流';
