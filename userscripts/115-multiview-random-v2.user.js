@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.67
+// @version      2.0.68
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.67';
+  const VERSION = '2.0.68';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -2855,16 +2855,107 @@
     } catch (_) { /* 忽略 */ }
   }
 
+  // 旁观官方页 /webapi/files/video 的响应，只摘结构与非敏感字段：
+  // 以前要用户 F12 手抄 200 Response，现在一键诊断就能直接带出来。
+  function summarizeVodApiResponse(url, text) {
+    const head = '  /webapi/files/video 响应摘要（已脱敏）: ' + sanitizeDiagUrl(url);
+    try {
+      const data = JSON.parse(String(text || ''));
+      const lines = [head];
+      const walk = (obj, prefix, depth) => {
+        if (!obj || typeof obj !== 'object' || depth > 2 || lines.length > 30) return;
+        for (const [k, v] of Object.entries(obj)) {
+          if (lines.length > 30) break;
+          const key = prefix + k;
+          if (v && typeof v === 'object') {
+            lines.push('    ' + key + ': {' + Object.keys(v).slice(0, 24).join(', ') + '}');
+            walk(v, key + '.', depth + 1);
+          } else if (typeof v === 'string' && /^https?:\/\//i.test(v)) {
+            lines.push('    ' + key + ': ' + sanitizeDiagUrl(v));
+          } else if (v == null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+            const s = String(v).slice(0, 100);
+            lines.push('    ' + key + ': ' + (DIAG_SECRET_PARAM.test(k) ? '***(' + s.length + ')' : s));
+          }
+        }
+      };
+      walk(data, '', 0);
+      return lines;
+    } catch (_) {
+      return [head + '（响应不是 JSON，长度 ' + String(text || '').length + '）'];
+    }
+  }
+
+  // 只读旁观：包装 fetch / XHR 但不改请求参数、不阻断、不吞异常，仅复制响应文本做摘要。
+  function installVodApiObserver() {
+    const save = (url, text) => {
+      if (!/\/webapi\/files\/video\b/i.test(String(url || ''))) return;
+      try {
+        const prev = typeof GM_getValue === 'function' ? GM_getValue(VOD_CAPTURE_KEY, null) : null;
+        const payload = prev && typeof prev === 'object' && prev.at ? prev : {
+          at: Date.now(), host: location.hostname,
+          pickcode: (() => { try { return new URL(location.href).searchParams.get('pickcode') || ''; } catch (_) { return ''; } })(),
+          ua: navigator.userAgent, resources: captureStreamUrls(30)
+        };
+        payload.videoApi = {
+          at: Date.now(), url: sanitizeDiagUrl(url),
+          lines: summarizeVodApiResponse(url, text)
+        };
+        try { if (typeof GM_setValue === 'function') GM_setValue(VOD_CAPTURE_KEY, payload); } catch (_) {}
+        renderVodHud(payload);
+        try { console.log('[115多画面 ' + VERSION + ' 官方页取流接口响应摘要]', payload.videoApi); } catch (_) {}
+      } catch (_) { /* 忽略 */ }
+    };
+    const nativeFetch = window.fetch;
+    if (typeof nativeFetch === 'function') {
+      window.fetch = function(...args) {
+        const result = nativeFetch.apply(this, args);
+        try {
+          const req = args[0];
+          const url = typeof req === 'string' ? req : (req && req.url) || '';
+          if (/\/webapi\/files\/video\b/i.test(url)) {
+            Promise.resolve(result).then(res => {
+              if (res && typeof res.clone === 'function') return res.clone().text().then(t => save(url, t));
+            }).catch(() => {});
+          }
+        } catch (_) {}
+        return result;
+      };
+    }
+    const XHR = window.XMLHttpRequest;
+    if (XHR && XHR.prototype) {
+      const open = XHR.prototype.open, send = XHR.prototype.send;
+      if (typeof open === 'function' && typeof send === 'function') {
+        XHR.prototype.open = function(method, url, ...rest) {
+          try { this.__mvWatchUrl = String(url || ''); } catch (_) {}
+          return open.call(this, method, url, ...rest);
+        };
+        XHR.prototype.send = function(...args) {
+          try {
+            if (/\/webapi\/files\/video\b/i.test(String(this.__mvWatchUrl || ''))) {
+              this.addEventListener('load', () => {
+                try { save(this.__mvWatchUrl, this.responseText); } catch (_) {}
+              }, { once: true });
+            }
+          } catch (_) {}
+          return send.apply(this, args);
+        };
+      }
+    }
+  }
+
   function installVodCapture() {
     let pickcode = '';
     try { pickcode = new URL(location.href).searchParams.get('pickcode') || ''; } catch (_) { /* 忽略 */ }
+    installVodApiObserver();
     const write = () => {
+      const prev = typeof GM_getValue === 'function' ? GM_getValue(VOD_CAPTURE_KEY, null) : null;
       const payload = {
         at: Date.now(),
         host: location.hostname,
         pickcode,
         ua: navigator.userAgent,
-        resources: captureStreamUrls(30)
+        resources: captureStreamUrls(30),
+        videoApi: prev && prev.videoApi ? prev.videoApi : null
       };
       try { GM_setValue(VOD_CAPTURE_KEY, payload); } catch (_) { /* 忽略 */ }
       renderVodHud(payload);
@@ -3046,6 +3137,57 @@
     } catch (_) { /* 不是 JSON */ }
     if (!msg && /^</.test(body)) msg = 'HTML 页面（不是 m3u8，路径可能不存在）';
     return { ok: false, code, head: (msg || body.slice(0, 120)).replace(/\s+/g, ' ').slice(0, 160) };
+  }
+
+  // 诊断脱敏：URL 与响应里的签名/会话/账号/文件名参数只留键名与长度，
+  // 让报告可以直接粘贴发给别人，不必手动遮挡 Cookie / Token / 账号信息。
+  const DIAG_SECRET_PARAM = /^(ck|se|tk|token|access_token|sign|signature|auth|key|uid|user_id|cookie|sid|session|u|name|title|file_name|filename|fn)$/i;
+  function sanitizeDiagUrl(value) {
+    const raw = String(value || '');
+    try {
+      const url = new URL(raw);
+      for (const key of Array.from(url.searchParams.keys())) {
+        if (DIAG_SECRET_PARAM.test(key)) {
+          const len = (url.searchParams.get(key) || '').length;
+          url.searchParams.set(key, '***' + len);
+        }
+      }
+      return url.href;
+    } catch (_) { return raw.slice(0, 220); }
+  }
+
+  // 最近取流失败环形记录：诊断时把"实际发生了什么"摆出来，不用再靠 F12 抄状态码。
+  // 只留最近 16 条，不含文件名、Cookie、Token，且绝不抛异常干扰播放。
+  const STREAM_FAILURE_LIMIT = 16;
+  const recentStreamFailures = [];
+  function recordStreamFailure(url, status, body, channel) {
+    try {
+      const peek = peekStreamBody(body);
+      let pickcode = '';
+      try { pickcode = new URL(url).searchParams.get('pickcode') || ''; } catch (_) { /* 忽略 */ }
+      // m3u8StreamUrl 把 pickcode 放在路径里（/api/video/m3u8/{pickcode}.m3u8），不带查询参数。
+      if (!pickcode) {
+        const m = /\/api\/video\/m3u8\/([A-Za-z0-9_-]+)/.exec(String(url || ''));
+        pickcode = m ? m[1] : '';
+      }
+      recentStreamFailures.unshift({
+        at: Date.now(), channel: channel || 'page', status: Number(status) || 0,
+        code: peek.code, head: peek.head.slice(0, 120),
+        url: sanitizeDiagUrl(url), pickcode
+      });
+      if (recentStreamFailures.length > STREAM_FAILURE_LIMIT) recentStreamFailures.length = STREAM_FAILURE_LIMIT;
+    } catch (_) { /* 忽略 */ }
+  }
+  function formatStreamFailureLines() {
+    if (!recentStreamFailures.length) return ['最近取流失败：无'];
+    const lines = ['最近取流失败（本页记录，共 ' + recentStreamFailures.length
+      + ' 条，列出最近 ' + Math.min(8, recentStreamFailures.length) + ' 条）'];
+    recentStreamFailures.slice(0, 8).forEach((row, i) => {
+      const t = new Date(row.at).toTimeString().slice(0, 8);
+      lines.push('  ' + (i + 1) + '. ' + t + ' · ' + row.channel + ' · HTTP ' + (row.status || '-')
+        + (row.code != null ? ' · code ' + row.code : '') + ' · ' + row.head);
+    });
+    return lines;
   }
 
   // 诊断专用：发一次 GET，把状态码和响应原文原样带回，永不抛异常。
@@ -3629,6 +3771,9 @@
           headers: { Referer: 'https://115.com/' },
           onload: response => {
             if (response.status < 200 || response.status >= 300) {
+              if (/api\/video\/m3u8|\.m3u8(\?|$)/i.test(url)) {
+                recordStreamFailure(url, response.status, response.responseText, 'GM');
+              }
               const error = new Error(`${label}失败（HTTP ${response.status}）`);
               error.httpStatus = response.status;
               finish(error);
@@ -3679,6 +3824,9 @@
       }).then(response => {
         return response.text().then(text => {
           if (response.status < 200 || response.status >= 300) {
+            if (/api\/video\/m3u8|\.m3u8(\?|$)/i.test(url)) {
+              recordStreamFailure(url, response.status, text, 'page');
+            }
             const error = new Error(`${label}失败（HTTP ${response.status}）`);
             error.httpStatus = response.status;
             return finish(error);
@@ -4762,7 +4910,7 @@
       onCaptchaVerified(session, 'manual');
     }, true);
     // 一键诊断：把"到底卡在哪一层"交给 115 自己回答，而不是让用户反复试。
-    dialog.diagButton = addAction('🔍 诊断', () => {
+    dialog.diagButton = addAction('📋 复制诊断', () => {
       void runStreamDiagnostics(dialog.session, dialog);
     });
     dialog.laterButton = addAction('稍后处理', () => {
@@ -4929,8 +5077,8 @@
             + '再等下去也不会自己好：m3u8 的 911 只认"在官方播放体系里完成的验证"，'
             + '跟等多久无关。请点「🔓 重新打开官方播放页」，在打开的页面里完成验证'
             + '（确认出现绿色对勾再回来），然后点「✅ 我已验证」。'
-            + '若官方页能正常播放、这里仍不行，点下方「🔍 诊断」——'
-            + '它会把这 5 种请求的原始结果摆出来，直接看出卡在哪一层。（v' + VERSION + '）'
+            + '若官方页能正常播放、这里仍不行，点下方「📋 复制诊断」——'
+            + '它会自动脱敏并复制官方页抓包、最近失败与本页试取结果，直接粘贴发我就行。（v' + VERSION + '）'
           : pinned + '第 ' + (attempt + 1) + ' 轮仍是 911。已累计等 ' + formatWait(captchaWaitedMs(attempt))
             + '，再等 ' + formatWait(next) + ' 后重试（共 ' + (CAPTCHA_RETRY_BACKOFF_MS.length + 1)
             + ' 轮）。期间请勿点「确定」，也勿刷新。';
@@ -5063,11 +5211,11 @@
       lines.push('  官方页里还没有取流请求 —— 在那边点开始播放、播几秒再回来');
     } else {
       res.slice(0, 10).forEach((row, i) => {
-        lines.push('  ' + (i + 1) + '. ' + row.url);
+        lines.push('  ' + (i + 1) + '. ' + sanitizeDiagUrl(row.url));
       });
       if (res.length > 10) lines.push('  …共 ' + res.length + ' 条');
       try {
-        const first = new URL(res[0].url);
+        const first = new URL(sanitizeDiagUrl(res[0].url));
         lines.push('  → 域: ' + first.origin + (first.search
           ? ' · 带查询参数 ' + first.search.slice(0, 90)
           : ' · 无查询参数（裸路径）'));
@@ -5112,20 +5260,84 @@
     return '结论：本页通道没拿到 m3u8，也没出现 911 —— 以上面官方页的真实请求为准。';
   }
 
-  // 一键诊断（2.0.47）：只做两件必要的事，并把官方页抓到的原始证据放在最前面。
+  // 剪贴板兜底：GM_setClipboard 不可用/被拒时，弹出可全选的文本框，保证"总能复制出来"。
+  function showDiagCopyBox(text) {
+    try {
+      let box = document.getElementById('mv-diag-copy-box');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = 'mv-diag-copy-box';
+        box.style.cssText = 'position:fixed;z-index:2147483647;right:12px;bottom:12px;width:min(680px,92vw);'
+          + 'max-height:62vh;display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid #4a7ab5;'
+          + 'border-radius:10px;background:rgba(10,16,26,.97);color:#dce9f8;font:12px/1.5 ui-monospace,Consolas,monospace;'
+          + 'box-shadow:0 10px 34px rgba(0,0,0,.65)';
+        const headEl = document.createElement('div');
+        headEl.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px';
+        const titleEl = document.createElement('strong');
+        titleEl.textContent = '诊断报告（已脱敏，全选复制发我即可）';
+        const closeEl = document.createElement('button');
+        closeEl.textContent = '关闭';
+        closeEl.style.cssText = 'border:1px solid #4a7ab5;background:#18365e;color:#fff;border-radius:5px;padding:3px 10px;cursor:pointer';
+        const ta = document.createElement('textarea');
+        ta.id = 'mv-diag-copy-text';
+        ta.readOnly = true;
+        ta.style.cssText = 'flex:1;min-height:180px;resize:vertical;background:#070d15;color:#cfe2f6;'
+          + 'border:1px solid #2c4767;border-radius:6px;padding:8px;font:inherit;user-select:text';
+        const copyEl = document.createElement('button');
+        copyEl.textContent = '📋 再复制一次';
+        copyEl.style.cssText = 'border:1px solid #4a7ab5;background:#18365e;color:#fff;border-radius:5px;padding:5px 12px;cursor:pointer';
+        closeEl.onclick = () => { box.hidden = true; };
+        copyEl.onclick = () => {
+          let ok = false;
+          try { if (typeof GM_setClipboard === 'function') { GM_setClipboard(ta.value, 'text'); ok = true; } } catch (_) {}
+          if (!ok && navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(ta.value).catch(() => {});
+          }
+          copyEl.textContent = ok ? '✅ 已复制' : '请手动全选复制';
+          ta.focus(); ta.select();
+        };
+        headEl.append(titleEl, closeEl);
+        box.append(headEl, ta, copyEl);
+        (document.body || document.documentElement).appendChild(box);
+      }
+      box.hidden = false;
+      const ta = box.querySelector('#mv-diag-copy-text');
+      ta.value = text;
+      ta.focus(); ta.select();
+    } catch (_) { /* 忽略 */ }
+  }
+
+  // 一键诊断（2.0.47 引入，2.0.68 升级为自包含可复制报告）：
   // 依据 2.0.46 实测：油猴后台通道一律 403（压根没有登录态），再拿它测 UA/Referer 只是白打请求、
   // 既拖慢诊断又多占风控额度 —— 所以整条 GM 通道从诊断里删除，只留唯一带登录态的页面通道。
+  // 2.0.68：顶栏常驻入口 + 自动脱敏 + 最近失败记录 + 官方页接口响应摘要 + 剪贴板兜底。
   async function runStreamDiagnostics(session, dialog) {
     if (!session || session.closed) return null;
-    const pickcode = session.captchaPickcode;
+    const fallback = recentStreamFailures.find(row => row.pickcode) || {};
+    const pickcode = session.captchaPickcode || fallback.pickcode || '';
     if (!pickcode) {
-      if (dialog) setCaptchaDialogStatus(dialog, '当前没有待验证的 pickcode —— 先让某一格被 911 拦一次再诊断。');
+      if (dialog) setCaptchaDialogStatus(dialog, '当前没有明确的 pickcode —— 先让某一格被拦一次，或点顶栏「📋 复制诊断」看环境信息。');
       return null;
     }
     const capture = vodCapturePayload();
-    const lines = ['诊断 pickcode: ' + pickcode, ''];
+    const lines = [
+      '115多画面诊断报告 v' + VERSION,
+      '时间: ' + new Date().toLocaleString(),
+      '页面: ' + sanitizeDiagUrl(location.href),
+      'UA: ' + navigator.userAgent,
+      '诊断 pickcode: ' + pickcode + (session.captchaPickcode ? '（当前受阻）' : '（最近失败）'),
+      ''
+    ];
     // ① 官方页自己的证据置顶：这是唯一"不用推断"的东西。
-    lines.push(...vodCaptureLines(capture), '');
+    lines.push('【1】官方页抓取（115vod.com）');
+    lines.push(...vodCaptureLines(capture));
+    if (capture && capture.videoApi && Array.isArray(capture.videoApi.lines) && capture.videoApi.lines.length) {
+      const ago = Math.max(0, Math.round((Date.now() - Number(capture.videoApi.at || 0)) / 1000));
+      lines.push('  /webapi/files/video 抓包（' + ago + ' 秒前）');
+      lines.push(...capture.videoApi.lines);
+    }
+    lines.push('', '【2】本页最近取流失败');
+    lines.push(...formatStreamFailureLines(), '');
     if (dialog && dialog.session === session) {
       renderDiag(dialog, lines.join('\n'));
       setCaptchaDialogStatus(dialog, '正在用本页通道试取一次…');
@@ -5134,56 +5346,42 @@
     // ② 本页通道：与真实取流同一条路，也是唯一带登录态的通道。
     const main = await probeRaw(m3u8StreamUrl(pickcode), 'page', {});
     const rows = [{ label: '① 本页通道 115.com', ...main }];
+    lines.push('【3】本页通道试取');
     lines.push('① 本页通道 115.com  ' + streamVerdict(main) + '  [' + (main.status || '-') + ' · ' + main.ms + 'ms]');
     lines.push('    ' + (main.head || '（响应体为空）'));
     if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
     // ③ 结论：只讲能确定的事，不硬凑。
     const verdict = streamConclusion(main, capture, pickcode);
-    lines.push('', verdict);
+    lines.push('', '【4】结论', verdict, '', '（报告已自动脱敏：签名/会话/账号参数只保留键名与长度）');
+    const text = lines.join('\n');
     if (dialog && dialog.session === session) {
-      renderDiag(dialog, lines.join('\n'));
-      setCaptchaDialogStatus(dialog, '诊断完成，完整结果已复制到剪贴板 —— 直接粘贴发我就行。');
+      renderDiag(dialog, text);
+      setCaptchaDialogStatus(dialog, '诊断完成，已自动复制到剪贴板 —— 直接粘贴发我就行。');
     }
     // 浮层里永远看不全，剪贴板才是完整的：省掉"截长图"的来回。
+    let copied = false;
     try {
-      if (typeof GM_setClipboard === 'function') GM_setClipboard(lines.join('\n'), 'text');
+      if (typeof GM_setClipboard === 'function') { GM_setClipboard(lines.join('\n'), 'text'); copied = true; }
     } catch (_) { /* 忽略 */ }
+    if (!copied) showDiagCopyBox(text);
     session.captchaDiagRows = rows;
-    try { console.log('[115多画面] 取流诊断\n' + lines.join('\n')); } catch (_) { /* 忽略 */ }
+    session.lastDiagText = text;
+    try { console.log('[115多画面] 取流诊断\n' + text); } catch (_) { /* 忽略 */ }
     return rows;
   }
 
-  // 排查用：控制台执行 __115mvDiag()，会用"页面通道"和"后台通道"各探一次被拦的那条，
-  // 打印状态码/响应首行。前者通、后者 911，就说明拦截是按请求来源判定的（不是账号状态）。
+  // 控制台入口：__115mvDiag() 生成并复制同一份完整报告；__115mvDiagText() 读最近一次报告全文。
   function installAuthDiagnostics() {
     const target = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     try {
+      target.__115mvDiagText = () => (active && active.lastDiagText) || '';
       target.__115mvDiag = async () => {
-        const session = active;
-        const pickcode = session && session.captchaPickcode;
-        if (!pickcode) {
-          console.warn('[115多画面] 当前没有受阻的视频，诊断无从下手（先让某个格子被 911 拦下）');
-          return null;
+        if (!active || active.closed) {
+          console.warn('[115多画面] 多画面播放器未运行，诊断无从下手');
+          return '';
         }
-        const url = m3u8StreamUrl(pickcode);
-        const read = async (label, preferPage) => {
-          const started = performance.now();
-          try {
-            const result = await requestText(url, undefined, 8000, label, preferPage);
-            const head = String(result.text || '').replace(/^\uFEFF/, '').trim().slice(0, 80);
-            return { label, ok: head.startsWith('#EXTM3U'), ms: Math.round(performance.now() - started), head };
-          } catch (error) {
-            return {
-              label, ok: false, ms: Math.round(performance.now() - started),
-              status: error.httpStatus, message: String(error.message || error).slice(0, 120)
-            };
-          }
-        };
-        const page = await read('页面通道', true);
-        const gm = await read('后台通道', false);
-        if (typeof console.table === 'function') console.table([page, gm]);
-        console.log('[115多画面] 诊断结果', { page, gm });
-        return { page, gm };
+        await runStreamDiagnostics(active);
+        return active.lastDiagText || '';
       };
     } catch (_) { /* 沙箱不允许写页面 window 时忽略 */ }
   }
@@ -11154,7 +11352,7 @@
         toolsButton: null, toolsTabButtons: {}, activeToolTab: null, exitButton: null,
         mainSlotId: null, secondaryMainSlotId: null, focusSlotId: null, selectedSlotId: 'slot-1',
         layoutButtons: [], layoutModeSelect: null, dualSmallCountSelect: null, aspectModeSelect: null, endModeSelect: null,
-        audioSourceSelect: null, pauseAllButton: null, layoutPickerMenu: null, layoutPickerButton: null,        roundStatus: null, infoText: null, description: null, versionBadge: null, swapAllButton: null, newRoundButton: null,
+        audioSourceSelect: null, pauseAllButton: null, layoutPickerMenu: null, layoutPickerButton: null,        roundStatus: null, infoText: null, description: null, versionBadge: null, diagCopyButton: null, swapAllButton: null, newRoundButton: null,
         filterToggleButton: null, filterPanel: null, filterInputs: null, filterMessage: null,
         recentButton: null, recentPanel: null, recentClearButton: null, recentMessage: null, favoritesButton: null, favoritePanel: null,
         videoMarks: new Map(indexed.preferenceRecords.map(entry => [entry.pickcode, entry])),
@@ -11541,10 +11739,22 @@
         element('small', '', playbackName + ' v' + VERSION + ' · ' + indexed.total + ' 个候选'));
       session.versionBadge = element('span', 'version', 'v' + VERSION);
       session.versionBadge.id = 'versionBadge';
+      session.diagCopyButton = element('button', 'diag-copy', '📋 复制诊断');
+      session.diagCopyButton.type = 'button';
+      session.diagCopyButton.title = '一键生成并复制脱敏诊断报告（403 / 911 时直接发我）';
+      session.diagCopyButton.onclick = event => {
+        event.preventDefault();
+        event.stopPropagation();
+        session.lastDiagText = '';
+        void runStreamDiagnostics(session).then(() => {
+          showDiagCopyBox(session.lastDiagText
+            || '当前没有明确的 pickcode。\n请先让某一格被 403/911 拦一次，或先到 115vod.com 官方播放页播几秒，再点此按钮。');
+        });
+      };
 
       bar.append(session.swapAllButton, session.newRoundButton, session.pauseAllButton, session.toolsButton, session.favoritesButton, session.likeExitButton, session.audioSourceSelect,
         session.endModeSelect, session.aspectModeSelect, session.startSkipField, session.layoutPickerButton,
-        session.infoText, session.versionBadge);
+        session.diagCopyButton, session.infoText, session.versionBadge);
       panel.append(bar, grid, layoutPickerMenu, toolsLayer, session.resumeButton, session.roundStatus,
         session.description, session.favoriteToast, session.exitButton, session.exploreScopeStatus, session.progressStatus);
       shadow.append(panel);
@@ -11661,6 +11871,7 @@
     .layout-picker-menu select{max-width:150px;min-width:88px;border:1px solid rgba(121,144,190,.24);background:#111729;color:#dbe4ff;padding:5px 6px;border-radius:7px;cursor:pointer;font:inherit;font-size:11px;white-space:nowrap}
     #topbar .info{color:#888;font-size:12px;margin-left:auto}
     #topbar .version{color:#666;font-size:10px;white-space:nowrap}
+    #topbar .diag-copy{border-color:rgba(120,190,255,.5);color:#cfe6ff;white-space:nowrap}
     #topbar #aspectModeSel{max-width:126px}
     .layout-picker-menu{position:fixed;top:50px;left:8px;z-index:60;display:flex;align-items:center;gap:7px;flex-wrap:wrap;max-width:min(88vw,560px);padding:10px;border:1px solid rgba(255,255,255,.18);border-radius:10px;background:rgba(20,22,26,.98);box-shadow:0 12px 40px rgba(0,0,0,.5)}
     .layout-picker-menu[hidden]{display:none!important}
