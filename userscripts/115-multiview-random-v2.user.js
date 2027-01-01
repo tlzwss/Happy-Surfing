@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.66
+// @version      2.0.67
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.66';
+  const VERSION = '2.0.67';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -4891,6 +4891,19 @@
           // 与"点完立刻恢复"的诉求相冲突。只有确认没放行时，才补诊断来解释原因。
           const page = await captchaProbeDetail(session.captchaPickcode, true);
           cleared = page.ok;
+          // 403 是连业务层都没进的来源页拒绝，不是 911 验证码未通过。
+          // 若官方页近期确实播过同一视频，说明验证已生效，直接试恢复一次即可；
+          // 不再让用户反复重验、也不白跑 5 轮退避。首格仍 403 时 failCell 会如实报错。
+          if (!cleared && Number(page.status) === 403 &&
+              vodCaptureConfirmsPlayback(vodCapturePayload(), session.captchaPickcode)) {
+            const dialog = captchaDialog;
+            if (dialog && dialog.session === session) {
+              setCaptchaDialogStatus(dialog, '官方播放页已确认验证通过；本页 115.com 取流返回 403（非验证码问题），正在试恢复一次…');
+            }
+            session.roundMessage = '验证已通过；本页 115.com 取流被 403 拒绝（非验证码问题）';
+            await resumeAfterAuth(session);
+            return;
+          }
           if (!cleared) {
             const diag = await captchaChannelDiagnose(session.captchaPickcode);
             // 结论钉在 session 上：后面每次刷新状态都带着它，不会像 2.0.37 那样
@@ -5021,6 +5034,20 @@
     } catch (_) { return null; }
   }
 
+  // 官方页近期确实播过同一视频的证据。用来区分「验证没过」和「验证已过、但本页 115.com
+  // 裸 m3u8 被来源策略 403 拒绝」：后者再点多少次「我已验证」都不会变，不该让用户反复验。
+  function vodCaptureConfirmsPlayback(payload, pickcode, maxAgeMs = 600000) {
+    const code = String(pickcode || '').trim();
+    if (!code || !payload || !payload.at) return false;
+    if (Date.now() - Number(payload.at) > maxAgeMs) return false;
+    if (!/115vod\.com/i.test(String(payload.host || ''))) return false;
+    const resources = Array.isArray(payload.resources) ? payload.resources : [];
+    const matchCode = row => String(row && row.url || '').includes(code);
+    if (String(payload.pickcode || '').trim() !== code && !resources.some(matchCode)) return false;
+    return resources.some(row =>
+      /\/webapi\/files\/video\b|\.m3u8(\?|$)|downurl|video\/play/i.test(String(row && row.url || '')));
+  }
+
   function vodCaptureLines(payload) {
     if (!payload) return ['官方页抓取：还没收到数据（打开官方播放页、播几秒再说）'];
     const lines = [];
@@ -5065,12 +5092,16 @@
     return '❌ HTTP ' + (row.status || '-');
   }
 
-  function streamConclusion(main, capture) {
+  function streamConclusion(main, capture, pickcode) {
     if (main && main.ok) return '结论：本页通道能取到 m3u8 —— 逐格恢复即可，问题已经不存在。';
     if (main && Number(main.status) === 403) {
-      return '结论：本页通道也是 403 —— 浏览器在本页发出的取流请求被直接拒绝。'
-        + '这指向"115 现在按请求来源页签发播放地址"，裸 m3u8 路径已不再对播放器之外的页面开放。'
-        + '改法只能照官方页的方式换链；先看上面它请求了什么。';
+      const confirmed = vodCaptureConfirmsPlayback(capture, pickcode || capture?.pickcode);
+      return '结论：本页通道也是 403 —— 浏览器在本页发出的取流请求被直接拒绝（连业务层都没进）。'
+        + (confirmed
+          ? '但官方页近期已成功播放同一视频，说明验证已通过、不必重新验证；'
+            + '这指向"115 按请求来源页签发播放地址"，裸 m3u8 路径已不再对 115.com 页面开放，需照官方页方式换取流链路。'
+          : '这指向"115 现在按请求来源页签发播放地址"，裸 m3u8 路径已不再对播放器之外的页面开放。'
+            + '先到官方播放页验证并播几秒，回来点「我已验证」；若仍 403，则需照官方页方式换链。');
     }
     if (main && Number(main.code) === 911) {
       const n = capture && Array.isArray(capture.resources) ? capture.resources.length : 0;
@@ -5107,7 +5138,7 @@
     lines.push('    ' + (main.head || '（响应体为空）'));
     if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
     // ③ 结论：只讲能确定的事，不硬凑。
-    const verdict = streamConclusion(main, capture);
+    const verdict = streamConclusion(main, capture, pickcode);
     lines.push('', verdict);
     if (dialog && dialog.session === session) {
       renderDiag(dialog, lines.join('\n'));
@@ -5165,12 +5196,15 @@
     // 405 是被拒绝取流、不是验证问题：不去弹验证码，直接把恢复流程走一遍。
     if (session.playlistRejected) { void resumeAfterAuth(session); return; }
     session.resumeButton.disabled = true;
-    let cleared = false;
-    try { cleared = await captchaProbeOnce(session.captchaPickcode); }
+    let page = null;
+    try { page = await captchaProbeDetail(session.captchaPickcode, true); }
     finally { session.resumeButton.disabled = false; }
     if (session.closed) return;
-    if (cleared) {
+    const vodConfirmed = page && Number(page.status) === 403 &&
+      vodCaptureConfirmsPlayback(vodCapturePayload(), session.captchaPickcode);
+    if ((page && page.ok) || vodConfirmed) {
       session.authVerifiedAt = Date.now();
+      if (vodConfirmed) session.roundMessage = '验证已通过；本页 115.com 取流被 403 拒绝（非验证码问题）';
       void resumeAfterAuth(session);
     } else {
       openCaptchaOverlay(session, session.captchaPickcode || '');
