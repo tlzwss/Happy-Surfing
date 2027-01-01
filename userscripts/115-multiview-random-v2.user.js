@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.70
+// @version      2.0.71
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.70';
+  const VERSION = '2.0.71';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -2967,6 +2967,11 @@
     // 2.0.49：删掉 2.0.46 加的同源试取。机制已查清，验证页里再自发两条裸请求只会多出两条 ❌ 记录，
     // 还得让浏览器多打两次请求；这里只做纯旁观抓取，不发任何额外请求。
     [1500, 4000, 9000, 16000, 26000].forEach(ms => setTimeout(write, ms));
+    // 2.0.71：用户看到画面就关标签时，定时重抓可能还没到点；关闭前再补写一次，
+    // 保证报告能带上实际播放发起的 m3u8 / CDN 请求证据。
+    ['pagehide', 'beforeunload'].forEach(type => {
+      try { window.addEventListener(type, write, { once: true }); } catch (_) { /* 忽略 */ }
+    });
   }
 
   // 本条脚本只在 115.com 主站做多画面；在官方播放页只装抓取器就退出。
@@ -3156,6 +3161,14 @@
     } catch (_) { return raw.slice(0, 220); }
   }
 
+  // 响应首行里可能夹带未经脱敏的 URL / 文件名，输出前统一打码。
+  function sanitizeDiagHead(text) {
+    return String(text || '')
+      .replace(/https?:\/\/[^\s\x22\x27<>]+/g, match => sanitizeDiagUrl(match))
+      .replace(/\s+/g, ' ')
+      .slice(0, 180);
+  }
+
   // 最近取流失败环形记录：诊断时把"实际发生了什么"摆出来，不用再靠 F12 抄状态码。
   // 只留最近 16 条，不含文件名、Cookie、Token，且绝不抛异常干扰播放。
   const STREAM_FAILURE_LIMIT = 16;
@@ -3200,7 +3213,8 @@
       const peek = peekStreamBody(text);
       return {
         kind, status: Number(status) || 0, ok: peek.ok, code: peek.code,
-        head: peek.head, error: error || '', ms: Math.round(performance.now() - started)
+        head: peek.head, error: error || '', ms: Math.round(performance.now() - started),
+        text: opts.raw ? String(text == null ? '' : text) : undefined
       };
     };
     if (kind === 'gm' && typeof GM_xmlhttpRequest === 'function') {
@@ -5275,8 +5289,9 @@
       return '结论：GM 与本页两条通道都是 403 —— 请求连业务层都没进。'
         + (confirmed
           ? '官方页近期已成功播放同一视频，说明验证已通过、不必重复验证；'
-            + '这是 115 的间歇性 403 窗口（同一路径此前曾返回 200），稍后重试即可，不必换链。'
-          : '这是 115 的间歇性 403 窗口，稍等几十秒重试即可；若持续不解，到官方播放页播几秒再回来点「我已验证」。');
+            + '115.com 裸 m3u8 路径已被来源策略拒绝，需改用官方页取流链路（见【5】可行性探针）。'
+          : '请先到官方播放页播放当前同一个 pickcode 播够 30 秒，再回来点「📋 复制诊断」；'
+            + '若官方页能播而这里双 403，即可确认需改用官方页链路。');
     }
     if (main && Number(main.code) === 911) {
       const n = capture && Array.isArray(capture.resources) ? capture.resources.length : 0;
@@ -5285,6 +5300,58 @@
         : '官方页还没抓到请求，去那边播几秒再来。');
     }
     return '结论：两条通道都没拿到 m3u8，也没出现 911 —— 以上面官方页的真实请求为准。';
+  }
+
+  // 从官方页抓包里找最近一条 CDN .m3u8（排除官方页自己的 site/api 中转路径）
+  function findVodCdnUrl(capture) {
+    const res = capture && Array.isArray(capture.resources) ? capture.resources : [];
+    for (let i = res.length - 1; i >= 0; i--) {
+      const url = String(res[i] && res[i].url || '');
+      if (/\.m3u8(\?|$)/i.test(url) && !/\/site\/api\/video\/m3u8\//i.test(url)) {
+        try { return trustedUrl(url); } catch (_) { /* 忽略 */ }
+      }
+    }
+    return '';
+  }
+
+  // 2.0.71 只读可行性探针：只诊断、不改播放。回答官方页换链的两个前提——
+  // ① 115.com 页面能否用 GM 拿到 115vod.com 的取流信息；
+  // ② 官方页实际用的 CDN .m3u8 能否在本页 fetch / GM 两种身份下加载。
+  async function vodLinkProbeLines(capture, pickcode) {
+    const lines = [];
+    const code = String(pickcode || (capture && capture.pickcode) || '').trim();
+    if (!code) return ['  无可用 pickcode，跳过官方页链路探针'];
+    const vodOpts = { referer: 'https://115vod.com/', ua: navigator.userAgent, raw: true };
+    const apiUrl = 'https://115vod.com/webapi/files/video?pickcode=' + encodeURIComponent(code) + '&local=1';
+    const api = await probeRaw(apiUrl, 'gm', vodOpts);
+    lines.push('① /webapi/files/video（GM，官方 Referer）  '
+      + (Number(api.status) === 200 ? '✅ 200（拿到 JSON）' : streamVerdict(api))
+      + '  [' + (api.status || '-') + ' · ' + api.ms + 'ms]');
+    if (Number(api.status) === 200 && api.text) {
+      lines.push(...summarizeVodApiResponse(apiUrl, api.text).map(s => '    ' + s));
+    } else {
+      lines.push('    ' + sanitizeDiagHead(api.head || api.error || '（响应体为空）'));
+    }
+    const siteUrl = 'https://115vod.com/site/api/video/m3u8/' + encodeURIComponent(code) + '.m3u8';
+    const site = await probeRaw(siteUrl, 'gm', vodOpts);
+    lines.push('② /site/api/video/m3u8/{pickcode}.m3u8（GM，官方 Referer）  '
+      + streamVerdict(site) + '  [' + (site.status || '-') + ' · ' + site.ms + 'ms]');
+    lines.push('    ' + sanitizeDiagHead(site.head || site.error || '（响应体为空）'));
+    const cdn = findVodCdnUrl(capture);
+    if (!cdn) {
+      lines.push('③ 官方页抓包里还没有 CDN .m3u8 —— 在官方页播够 30 秒再回来复制');
+      return lines;
+    }
+    const ago = Math.max(0, Math.round((Date.now() - Number(capture && capture.at || 0)) / 1000));
+    lines.push('③ CDN .m3u8 对照（抓包 ' + ago + ' 秒前，签名可能已过期）');
+    lines.push('    ' + sanitizeDiagUrl(cdn));
+    const page = await probeRaw(cdn, 'page', { raw: true });
+    lines.push('    本页 fetch  ' + streamVerdict(page) + '  [' + (page.status || '-') + ' · ' + page.ms + 'ms]  '
+      + sanitizeDiagHead(page.head || page.error || '（响应体为空）'));
+    const gm = await probeRaw(cdn, 'gm', vodOpts);
+    lines.push('    GM 官方 UA/Referer  ' + streamVerdict(gm) + '  [' + (gm.status || '-') + ' · ' + gm.ms + 'ms]  '
+      + sanitizeDiagHead(gm.head || gm.error || '（响应体为空）'));
+    return lines;
   }
 
   // 剪贴板兜底：GM_setClipboard 不可用/被拒时，弹出可全选的文本框，保证"总能复制出来"。
@@ -5382,13 +5449,20 @@
     const rows = [{ label: '① 后台 GM（播放优先）', ...main }, { label: '② 本页通道 115.com（兜底）', ...pageProbe }];
     lines.push('【3】取流通道试取');
     lines.push('① 后台 GM（播放优先）  ' + streamVerdict(main) + '  [' + (main.status || '-') + ' · ' + main.ms + 'ms]');
-    lines.push('    ' + (main.head || '（响应体为空）'));
+    lines.push('    ' + sanitizeDiagHead(main.head || main.error || '（响应体为空）'));
     lines.push('② 本页通道 115.com（兜底）  ' + streamVerdict(pageProbe) + '  [' + (pageProbe.status || '-') + ' · ' + pageProbe.ms + 'ms]');
-    lines.push('    ' + (pageProbe.head || '（响应体为空）'));
+    lines.push('    ' + sanitizeDiagHead(pageProbe.head || pageProbe.error || '（响应体为空）'));
     if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
     // ③ 结论：只讲能确定的事，不硬凑。
     const verdict = streamConclusion(main, capture, pickcode, pageProbe);
-    lines.push('', '【4】结论', verdict, '', '（报告已自动脱敏：签名/会话/账号参数只保留键名与长度）');
+    lines.push('', '【4】结论', verdict, '');
+    if (dialog && dialog.session === session) {
+      renderDiag(dialog, lines.join('\n'));
+      setCaptchaDialogStatus(dialog, '正在只读探测官方页链路可行性…');
+    }
+    lines.push('【5】官方页链路可行性（只读探针，不改播放）');
+    lines.push(...await vodLinkProbeLines(capture, pickcode));
+    lines.push('', '（报告已自动脱敏：签名/会话/账号参数只保留键名与长度）');
     const text = lines.join('\n');
     if (dialog && dialog.session === session) {
       renderDiag(dialog, text);
@@ -5397,7 +5471,7 @@
     // 浮层里永远看不全，剪贴板才是完整的：省掉"截长图"的来回。
     let copied = false;
     try {
-      if (typeof GM_setClipboard === 'function') { GM_setClipboard(lines.join('\n'), 'text'); copied = true; }
+      if (typeof GM_setClipboard === 'function') { GM_setClipboard(text, 'text'); copied = true; }
     } catch (_) { /* 忽略 */ }
     if (!copied) showDiagCopyBox(text);
     session.captchaDiagRows = rows;
