@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.69
+// @version      2.0.70
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.69';
+  const VERSION = '2.0.70';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -3840,13 +3840,33 @@
     });
   }
 
-  // preferPage=true 时，同源 URL 先走页面 fetch（带 Cookie），只有在"请求根本没发出去"
-  // 的情况下（CORS/网络类型错误）才回退 GM；HTTP 状态码与 911 属于真实业务结果，必须原样上抛。
-  function requestText(url, signal, timeout = 20000, label = '获取播放列表', preferPage = false) {
-    if (!preferPage || !isSameOriginUrl(url)) return gmRequestText(url, signal, timeout, label);
-    return pageFetchText(url, signal, timeout, label).catch(error => {
-      if (error && (error.name === 'AbortError' || error.httpStatus != null)) throw error;
-      return gmRequestText(url, signal, timeout, label);
+  // 2.0.70：恢复原始 v2.0.24 的 GM 优先取流（匿名 + Referer: https://115.com/）。
+  // 实测对照：115.com 页面带 Cookie 的裸 m3u8 fetch 会间歇性 403，而同一路径 GM 通道可正常放行；
+  // 所以同源 URL 默认先走 GM，只有 GM 失败（含 403/911/网络错）才回退页面通道一次，
+  // 两者都失败才上抛。preferPage=true 仅供诊断/双通道对比显式指定页面优先；
+  // allowFallback=false 用于双通道对比时禁止回退，保证两条结果互不串台。
+  function requestText(url, signal, timeout = 20000, label = '获取播放列表', preferPage = false, allowFallback = true) {
+    if (!isSameOriginUrl(url)) return gmRequestText(url, signal, timeout, label);
+    // 115 的 911 是 HTTP 200 + JSON（code 911），不是 HTTP 状态码。GM 匿名请求很容易吃到这种
+    // 业务层 911，而页面通道可能已放行；所以 GM 分支拿到非 m3u8 的 JSON 也要当失败，触发兜底。
+    const ensureM3u8 = response => {
+      if (!allowFallback || !/api\/video\/m3u8|\.m3u8(\?|$)/i.test(url)) return response;
+      const peek = peekStreamBody(response && response.text);
+      if (peek.ok) return response;
+      const error = new Error(label + '失败（code ' + peek.code + (peek.head ? ' ' + peek.head.slice(0, 80) : '') + '）');
+      error.httpStatus = 200;
+      error.streamCode = peek.code;
+      throw error;
+    };
+    if (preferPage) {
+      return pageFetchText(url, signal, timeout, label).then(ensureM3u8).catch(error => {
+        if (!allowFallback || (error && (error.name === 'AbortError' || error.httpStatus != null))) throw error;
+        return gmRequestText(url, signal, timeout, label);
+      });
+    }
+    return gmRequestText(url, signal, timeout, label).then(ensureM3u8).catch(error => {
+      if (!allowFallback || (error && error.name === 'AbortError')) throw error;
+      return pageFetchText(url, signal, timeout, label).then(ensureM3u8);
     });
   }
 
@@ -4929,11 +4949,11 @@
   }
 
   // 单请求试探：只取被拦的那一条 m3u8。这是唯一能确认"115 真放行了"的低成本办法。
-  // preferPage=true 走页面通道（带登录 Cookie，与播放完全同一路），
-  // false 走后台通道（油猴 GM 请求，无 Cookie）。两者对比就是下面诊断的依据。
+  // 2.0.70：默认 preferPage=false，与播放一致（GM 优先、失败回退页面通道）；
+  // preferPage=true 仅供双通道诊断显式指定页面优先。
   // 返回详情而不是布尔值：911 和"这个地址已失效"看起来都是"没放行"，
   // 但修法完全相反，必须把 115 的脸色（HTTP 码 / 业务码）原样留下来。
-  async function captchaProbeDetail(pickcode, preferPage = true) {
+  async function captchaProbeDetail(pickcode, preferPage = false) {
     if (!pickcode) return { ok: false, status: 0, code: null, note: '没有 pickcode' };
     try {
       // 探测必须与被拦后的取流走同一条通道，否则"探测放行"并不代表真能播。
@@ -4951,25 +4971,33 @@
       };
     } catch (error) {
       return {
-        ok: false, status: Number(error && error.httpStatus) || 0, code: null,
+        ok: false, status: Number(error && error.httpStatus) || 0,
+        code: Number(error && error.streamCode) || null,
         note: String(error && error.message || error).slice(0, 40)
       };
     }
   }
 
-  async function captchaProbeOnce(pickcode, preferPage = true) {
+  async function captchaProbeOnce(pickcode, preferPage = false) {
     return (await captchaProbeDetail(pickcode, preferPage)).ok;
   }
 
-  // 双通道对比：同一条被拦的 m3u8，先用页面通道、再用后台通道各探一次。
-  // 结论只有三种，对应三套完全不同的修法：
-  //   页面通、后台不通 → 911 按“请求来源”判定（不带 Cookie 的后台请求被当程序化流量）
-  //   两条都不通        → 账号级临时保护还没解除（要等冷却或再验一次）
-  //   页面不通、后台通  → 异常，需要看具体状态码
+  // 双通道对比：同一条被拦的 m3u8，用页面通道、后台 GM 通道各探一次（禁止回退，互不串台）。
+  // 2.0.70 起 GM 是播放优先通道，所以「后台通、页面不通」是预期内的正常情况，不阻碍播放。
   async function captchaChannelDiagnose(pickcode) {
     if (!pickcode) return null;
-    const page = await captchaProbeDetail(pickcode, true);
-    const background = await captchaProbeDetail(pickcode, false);
+    const url = m3u8StreamUrl(pickcode);
+    const run = async (preferPage) => {
+      try {
+        const peek = peekStreamBody((await requestText(url, undefined, CAPTCHA_PROBE_TIMEOUT_MS, '通道诊断', preferPage, false)).text);
+        return peek.ok ? { ok: true, status: 200, code: null, note: '' }
+          : { ok: false, status: 200, code: peek.code, note: (peek.code != null ? 'code ' + peek.code : '非 m3u8') + (peek.head ? ' ' + peek.head.slice(0, 80) : '') };
+      } catch (error) {
+        return { ok: false, status: Number(error && error.httpStatus) || 0, code: null, note: String(error && error.message || error).slice(0, 40) };
+      }
+    };
+    const page = await run(true);
+    const background = await run(false);
     const diag = { page, background, at: Date.now() };
     try { console.log('[115多画面] 双通道诊断', diag); } catch (_) { /* 忽略 */ }
     return diag;
@@ -4991,14 +5019,14 @@
     if (!diag) return '';
     const tag = '（页面 ' + captchaProbeTag(diag.page) + ' / 后台 ' + captchaProbeTag(diag.background) + '）';
     if (diag.page.ok && diag.background.ok) return '通道诊断：两条通道都已放行' + tag;
-    if (diag.page.ok && !diag.background.ok) return '通道诊断：页面通道已放行、后台被拦 → 拦截按来源判定' + tag;
-    if (!diag.page.ok && diag.background.ok) return '通道诊断：只有后台通道放行（异常，请把此提示发给作者）' + tag;
+    if (diag.background.ok && !diag.page.ok) return '通道诊断：后台 GM 通道（播放优先）已放行、页面通道被拦 → 不影响播放' + tag;
+    if (diag.page.ok && !diag.background.ok) return '通道诊断：页面通道已放行、后台 GM 被拦 → 拦截按来源判定' + tag;
     // 两条都不通：先排除"这个视频地址本身失效"，那和账号被拦是两件事
-    if (diag.page.status === 200 && diag.page.code != null && Number(diag.page.code) !== 911) {
-      return '通道诊断：返回 code ' + diag.page.code + ' 而不是 911 → 该视频地址已失效，重新取流即可' + tag;
+    if (diag.background.status === 200 && diag.background.code != null && Number(diag.background.code) !== 911) {
+      return '通道诊断：返回 code ' + diag.background.code + ' 而不是 911 → 该视频地址已失效，重新取流即可' + tag;
     }
-    if (diag.page.status === 404) return '通道诊断：页面通道 404 → pickcode 失效，重新取流即可' + tag;
-    if (!diag.page.status) return '通道诊断：页面通道请求没发出去（网络/CORS）' + tag;
+    if (diag.background.status === 404) return '通道诊断：后台 GM 通道 404 → pickcode 失效，重新取流即可' + tag;
+    if (!diag.background.status) return '通道诊断：后台 GM 通道请求没发出去（网络/油猴授权）' + tag;
     return '通道诊断：两条都是 911 → 账号临时保护仍未解除' + tag;
   }
 
@@ -5034,21 +5062,20 @@
         // 之后只做单请求试探，避免多打请求反而加重限速。
         let cleared;
         if (attempt === 0) {
-          // 2.0.44：首轮只发 1 个请求（页面通道，与真实取流同一条路）。
-          // 以前首轮就做"双通道对比"= 2 个请求，其中一个还不带 Cookie、更容易被判程序化流量，
-          // 与"点完立刻恢复"的诉求相冲突。只有确认没放行时，才补诊断来解释原因。
-          const page = await captchaProbeDetail(session.captchaPickcode, true);
-          cleared = page.ok;
+          // 2.0.70：首轮只发 1 次探测，与真实取流同通道（GM 优先、失败回退页面通道）。
+          // 只有确认没放行时，才补双通道诊断来解释原因。
+          const probe = await captchaProbeDetail(session.captchaPickcode);
+          cleared = probe.ok;
           // 403 是连业务层都没进的来源页拒绝，不是 911 验证码未通过。
           // 若官方页近期确实播过同一视频，说明验证已生效，直接试恢复一次即可；
           // 不再让用户反复重验、也不白跑 5 轮退避。首格仍 403 时 failCell 会如实报错。
-          if (!cleared && Number(page.status) === 403 &&
+          if (!cleared && Number(probe.status) === 403 &&
               vodCaptureConfirmsPlayback(vodCapturePayload(), session.captchaPickcode)) {
             const dialog = captchaDialog;
             if (dialog && dialog.session === session) {
-              setCaptchaDialogStatus(dialog, '官方播放页已确认验证通过；本页 115.com 取流返回 403（非验证码问题），正在试恢复一次…');
+              setCaptchaDialogStatus(dialog, '官方播放页已确认验证通过；本页取流返回 403（非验证码问题），正在试恢复一次…');
             }
-            session.roundMessage = '验证已通过；本页 115.com 取流被 403 拒绝（非验证码问题）';
+            session.roundMessage = '验证已通过；本页取流被 403 拒绝（非验证码问题）';
             await resumeAfterAuth(session);
             return;
           }
@@ -5057,7 +5084,7 @@
             // 结论钉在 session 上：后面每次刷新状态都带着它，不会像 2.0.37 那样
             // 只在第 1 次出现、随后被"仍在拦截"盖掉（用户看到的就只剩结论的残片）。
             if (diag) session.captchaDiag = diag;
-            cleared = diag ? diag.page.ok : false;
+            cleared = diag ? (diag.background.ok || diag.page.ok) : false;
           }
         } else {
           cleared = await captchaProbeOnce(session.captchaPickcode);
@@ -5182,8 +5209,8 @@
     } catch (_) { return null; }
   }
 
-  // 官方页近期确实播过同一视频的证据。用来区分「验证没过」和「验证已过、但本页 115.com
-  // 裸 m3u8 被来源策略 403 拒绝」：后者再点多少次「我已验证」都不会变，不该让用户反复验。
+  // 官方页近期确实播过同一视频的证据。用来区分「验证没过」和「验证已过、但本页取流遇到
+  // 间歇性 403」：后者再点多少次「我已验证」都不会变，不该让用户反复验。
   function vodCaptureConfirmsPlayback(payload, pickcode, maxAgeMs = 600000) {
     const code = String(pickcode || '').trim();
     if (!code || !payload || !payload.at) return false;
@@ -5240,24 +5267,24 @@
     return '❌ HTTP ' + (row.status || '-');
   }
 
-  function streamConclusion(main, capture, pickcode) {
-    if (main && main.ok) return '结论：本页通道能取到 m3u8 —— 逐格恢复即可，问题已经不存在。';
+  function streamConclusion(main, capture, pickcode, fallback) {
+    if (main && main.ok) return '结论：后台 GM 通道（播放优先）能取到 m3u8 —— 与原始版本取流方式一致，逐格恢复即可。';
+    if (fallback && fallback.ok) return '结论：后台 GM 通道被拦，但本页通道（兜底）能取到 m3u8 —— 播放会自动回退页面通道；若仍频繁异常，可对比两条通道的状态码。';
     if (main && Number(main.status) === 403) {
       const confirmed = vodCaptureConfirmsPlayback(capture, pickcode || capture?.pickcode);
-      return '结论：本页通道也是 403 —— 浏览器在本页发出的取流请求被直接拒绝（连业务层都没进）。'
+      return '结论：GM 与本页两条通道都是 403 —— 请求连业务层都没进。'
         + (confirmed
-          ? '但官方页近期已成功播放同一视频，说明验证已通过、不必重新验证；'
-            + '这指向"115 按请求来源页签发播放地址"，裸 m3u8 路径已不再对 115.com 页面开放，需照官方页方式换取流链路。'
-          : '这指向"115 现在按请求来源页签发播放地址"，裸 m3u8 路径已不再对播放器之外的页面开放。'
-            + '先到官方播放页验证并播几秒，回来点「我已验证」；若仍 403，则需照官方页方式换链。');
+          ? '官方页近期已成功播放同一视频，说明验证已通过、不必重复验证；'
+            + '这是 115 的间歇性 403 窗口（同一路径此前曾返回 200），稍后重试即可，不必换链。'
+          : '这是 115 的间歇性 403 窗口，稍等几十秒重试即可；若持续不解，到官方播放页播几秒再回来点「我已验证」。');
     }
     if (main && Number(main.code) === 911) {
       const n = capture && Array.isArray(capture.resources) ? capture.resources.length : 0;
-      return '结论：本页通道 911（风控）。' + (n
-        ? '上面是官方页自己请求的 ' + n + ' 条地址 —— 按它改，回到"验证完就能播"。'
+      return '结论：GM 通道 911（风控）。' + (n
+        ? '上面是官方页自己请求的 ' + n + ' 条地址，可作为对照。'
         : '官方页还没抓到请求，去那边播几秒再来。');
     }
-    return '结论：本页通道没拿到 m3u8，也没出现 911 —— 以上面官方页的真实请求为准。';
+    return '结论：两条通道都没拿到 m3u8，也没出现 911 —— 以上面官方页的真实请求为准。';
   }
 
   // 剪贴板兜底：GM_setClipboard 不可用/被拒时，弹出可全选的文本框，保证"总能复制出来"。
@@ -5313,10 +5340,9 @@
     } catch (_) { /* 忽略 */ }
   }
 
-  // 一键诊断（2.0.47 引入，2.0.68 升级为自包含可复制报告）：
-  // 依据 2.0.46 实测：油猴后台通道一律 403（压根没有登录态），再拿它测 UA/Referer 只是白打请求、
-  // 既拖慢诊断又多占风控额度 —— 所以整条 GM 通道从诊断里删除，只留唯一带登录态的页面通道。
+  // 一键诊断（2.0.47 引入，2.0.68 升级为自包含可复制报告，2.0.70 补回 GM 通道对照）：
   // 2.0.68：顶栏常驻入口 + 自动脱敏 + 最近失败记录 + 官方页接口响应摘要 + 剪贴板兜底。
+  // 2.0.70：播放改为 GM 优先后，诊断同时给出 GM（播放优先）与本页（兜底）两条结果。
   async function runStreamDiagnostics(session, dialog) {
     if (!session || session.closed) return null;
     const fallback = recentStreamFailures.find(row => row.pickcode) || {};
@@ -5346,18 +5372,22 @@
     lines.push(...formatStreamFailureLines(), '');
     if (dialog && dialog.session === session) {
       renderDiag(dialog, lines.join('\n'));
-      setCaptchaDialogStatus(dialog, '正在用本页通道试取一次…');
+      setCaptchaDialogStatus(dialog, '正在用 GM 与本页两条通道各试取一次…');
     }
     await sleep(600);
-    // ② 本页通道：与真实取流同一条路，也是唯一带登录态的通道。
-    const main = await probeRaw(m3u8StreamUrl(pickcode), 'page', {});
-    const rows = [{ label: '① 本页通道 115.com', ...main }];
-    lines.push('【3】本页通道试取');
-    lines.push('① 本页通道 115.com  ' + streamVerdict(main) + '  [' + (main.status || '-') + ' · ' + main.ms + 'ms]');
+    // ② 两条通道：GM 是播放优先通道，本页是兜底通道，一次诊断就能看出差别。
+    const target = m3u8StreamUrl(pickcode);
+    const main = await probeRaw(target, 'gm', {});
+    const pageProbe = await probeRaw(target, 'page', {});
+    const rows = [{ label: '① 后台 GM（播放优先）', ...main }, { label: '② 本页通道 115.com（兜底）', ...pageProbe }];
+    lines.push('【3】取流通道试取');
+    lines.push('① 后台 GM（播放优先）  ' + streamVerdict(main) + '  [' + (main.status || '-') + ' · ' + main.ms + 'ms]');
     lines.push('    ' + (main.head || '（响应体为空）'));
+    lines.push('② 本页通道 115.com（兜底）  ' + streamVerdict(pageProbe) + '  [' + (pageProbe.status || '-') + ' · ' + pageProbe.ms + 'ms]');
+    lines.push('    ' + (pageProbe.head || '（响应体为空）'));
     if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
     // ③ 结论：只讲能确定的事，不硬凑。
-    const verdict = streamConclusion(main, capture, pickcode);
+    const verdict = streamConclusion(main, capture, pickcode, pageProbe);
     lines.push('', '【4】结论', verdict, '', '（报告已自动脱敏：签名/会话/账号参数只保留键名与长度）');
     const text = lines.join('\n');
     if (dialog && dialog.session === session) {
@@ -5400,15 +5430,15 @@
     // 405 是被拒绝取流、不是验证问题：不去弹验证码，直接把恢复流程走一遍。
     if (session.playlistRejected) { void resumeAfterAuth(session); return; }
     session.resumeButton.disabled = true;
-    let page = null;
-    try { page = await captchaProbeDetail(session.captchaPickcode, true); }
+    let probe = null;
+    try { probe = await captchaProbeDetail(session.captchaPickcode); }
     finally { session.resumeButton.disabled = false; }
     if (session.closed) return;
-    const vodConfirmed = page && Number(page.status) === 403 &&
+    const vodConfirmed = probe && Number(probe.status) === 403 &&
       vodCaptureConfirmsPlayback(vodCapturePayload(), session.captchaPickcode);
-    if ((page && page.ok) || vodConfirmed) {
+    if ((probe && probe.ok) || vodConfirmed) {
       session.authVerifiedAt = Date.now();
-      if (vodConfirmed) session.roundMessage = '验证已通过；本页 115.com 取流被 403 拒绝（非验证码问题）';
+      if (vodConfirmed) session.roundMessage = '验证已通过；本页取流被 403 拒绝（非验证码问题）';
       void resumeAfterAuth(session);
     } else {
       openCaptchaOverlay(session, session.captchaPickcode || '');
@@ -5641,10 +5671,10 @@
     session.abort.signal.addEventListener('abort', abortOnClose, { once: true });
     try {
       timingMark(cell, 't2');
-      // 走页面通道（带 Cookie），与 115 网页自身取流一致；被 911 拦下的概率低得多。
+      // 2.0.70：GM 优先（与原始 v2.0.24 一致），GM 失败时由 requestText 回退页面通道一次。
       await playlistSlot();   // 排队：一次只让一个 m3u8 请求出去
       if (session.closed || cell.failed) return;   // 排队期间被关掉/换片，就别发了
-      const result = await requestText(m3u8StreamUrl(item.pickcode), controller.signal, 20000, '获取播放列表', true);
+      const result = await requestText(m3u8StreamUrl(item.pickcode), controller.signal, 20000, '获取播放列表');
       if (session.closed || (!resumeProbe && session.authBlocked) || generation !== cell.generation || cell.item !== item) return;
       timingMark(cell, 't3');
       const source = chooseSource(result.text, result.url, cellTargetHeight(session, cell));
