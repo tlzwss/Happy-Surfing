@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.68
+// @version      2.0.69
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.68';
+  const VERSION = '2.0.69';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -5286,7 +5286,12 @@
         const copyEl = document.createElement('button');
         copyEl.textContent = '📋 再复制一次';
         copyEl.style.cssText = 'border:1px solid #4a7ab5;background:#18365e;color:#fff;border-radius:5px;padding:5px 12px;cursor:pointer';
-        closeEl.onclick = () => { box.hidden = true; };
+        // 内联 display:flex 会盖掉浏览器默认的 [hidden]{display:none}，必须同时改 display。
+        closeEl.onclick = () => {
+          box.hidden = true;
+          box.style.display = 'none';
+          try { ta.blur(); } catch (_) { /* 忽略 */ }
+        };
         copyEl.onclick = () => {
           let ok = false;
           try { if (typeof GM_setClipboard === 'function') { GM_setClipboard(ta.value, 'text'); ok = true; } } catch (_) {}
@@ -5301,6 +5306,7 @@
         (document.body || document.documentElement).appendChild(box);
       }
       box.hidden = false;
+      box.style.display = 'flex';
       const ta = box.querySelector('#mv-diag-copy-text');
       ta.value = text;
       ta.focus(); ta.select();
