@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.73
+// @version      2.0.74
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2761,7 +2761,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.73';
+  const VERSION = '2.0.74';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -3951,6 +3951,23 @@
     });
   }
 
+  // 2.0.74：官方接口 911 是 HTTP 200 + JSON（state:false / code:911 / error / data.url），
+  // 绝不能当成"视频未转码或无播放权限"吞掉——否则验证窗不会弹，整轮逐格白打请求。
+  function parseVodAuthError(text) {
+    let data;
+    try { data = JSON.parse(String(text || '')); } catch (_) { return null; }
+    if (!data || data.state !== false) return null;
+    const code = Number(data.code) || 0;
+    const error = String(data.error || '').trim();
+    if (code !== 911 && !/911|账号异常|验证激活|请验证账号|人机验证/i.test(error)) return null;
+    let url = '';
+    try {
+      const raw = String(data && data.data && data.data.url || '').trim();
+      if (raw) url = trustedUrl(raw.replace(/^http:\/\//i, 'https://'));
+    } catch (_) { /* 忽略非法入口 */ }
+    return { code: code || 911, error: error || '请验证账号', url };
+  }
+
   function parseVodPlaySource(text) {
     let data;
     try { data = JSON.parse(String(text || '')); } catch (_) { return null; }
@@ -4048,6 +4065,14 @@
       vodCacheStats.misses++;
       pending = (async () => {
         const result = await gmVodText(vodFileApiUrl(code), undefined, timeout, '官方页取流信息');
+        const auth = parseVodAuthError(result.text);
+        if (auth) {
+          const error = new Error('官方接口 911（账号风控）：' + auth.error
+            + (auth.url ? '｜验证入口: ' + auth.url : ''));
+          error.httpStatus = 911;
+          error.vodAuth = auth;
+          throw error;
+        }
         const source = parseVodPlaySource(result.text);
         if (!source) {
           const error = new Error('官方页未返回可用播放地址（该视频可能尚未转码或无播放权限）');
@@ -4769,6 +4794,7 @@
       disposeCell(cell);
       session.authBlocked = true;
       session.playlistRejected = playlistRejected;
+      if (/官方接口 911/.test(String(message || ''))) session.vodAuthErrorText = String(message);
       if (!playlistRejected) {
         // 记下"被拦的那一条"，验证放行探测就用它探；405 那种不是验证能解决的，不弹窗。
         const blockedPickcode = String(failedItem && failedItem.pickcode || '').trim();
@@ -5036,11 +5062,12 @@
       try { window.open(url, '_blank', 'noopener'); opened = true; } catch (_) { opened = false; }
     }
     if (dialog && dialog.session === session) {
-      setCaptchaDialogStatus(dialog, opened
+      const reason = session.vodAuthErrorText ? '115 官方接口返回：' + session.vodAuthErrorText + '。' : '';
+      setCaptchaDialogStatus(dialog, reason + (opened
         ? (auto
           ? '已自动打开 115 官方播放页（新标签）。请切过去：点选汉字 → 确定 → 让它播几秒（有画面即可）→ 回来点「✅ 我已验证」。'
           : '已打开 ' + url + '。在那里完成验证并点「确定」，然后回来点「✅ 我已验证」。')
-        : '没能自动打开窗口，请点下面的「🔓 重新打开官方播放页」，或手动复制上面的地址访问；验证完再点「✅ 我已验证」。');
+        : '没能自动打开窗口，请点下面的「🔓 重新打开官方播放页」，或手动复制上面的地址访问；验证完再点「✅ 我已验证」。'));
     }
     session.roundMessage = opened
       ? '请在已打开的官方播放页完成验证，回来点「✅ 我已验证」'
@@ -5248,12 +5275,38 @@
     void startAuthRecovery(session, source === 'probe' ? 0 : CAPTCHA_SETTLE_MS);
   }
 
+  // 2.0.74：官方链路验证后只探一次 /webapi/files/video，未放行绝不盲启 9 格。
+  // 放行时顺手把结果写进缓存，首格恢复直接命中，不额外打接口。
+  async function officialLinkAuthProbe(session) {
+    const code = String(session && session.captchaPickcode || '').trim();
+    if (!session || session.closed || !code) return false;
+    try {
+      const result = await gmVodText(vodFileApiUrl(code), undefined, 15000, '验证放行探测');
+      const auth = parseVodAuthError(result.text);
+      const source = auth ? null : parseVodPlaySource(result.text);
+      if (source) {
+        rememberVodSource(code, source);
+        session.vodAuthErrorText = '';
+        return true;
+      }
+      session.vodAuthErrorText = auth ? ('官方接口 911（账号风控）：' + auth.error) : '';
+      const dialog = captchaDialog;
+      if (dialog && dialog.session === session) {
+        setCaptchaDialogStatus(dialog, auth
+          ? '115 仍未放行：' + auth.error + '。请在已打开的官方播放页完成验证并实际播几秒（必要时按提示在手机 115 App 激活），再回来点「✅ 我已验证」。'
+          : '官方接口仍未返回可用播放地址，请在官方播放页完成验证并实际播几秒，再回来点「✅ 我已验证」。');
+      }
+      session.roundMessage = auth ? ('115 账号验证未通过：' + auth.error) : '115 官方接口尚未放行，等待验证';
+      return false;
+    } catch (_) { return false; }
+  }
+
   // 静置 → 单请求试探 → 未放行则按退避表继续试探；放行才逐格恢复。
   async function startAuthRecovery(session, firstDelay) {
     if (!session || session.closed || !session.authBlocked || session.authRecovering) return;
-    // 官方链路模式下 115.com 裸 m3u8 的 403 与播放无关，不必再试探或让用户重验。
+    // 官方链路模式下 115.com 裸 m3u8 的 403 与播放无关，只探官方取流接口。
     if (session.officialLinkMode) {
-      await resumeAfterAuth(session);
+      if (await officialLinkAuthProbe(session)) await resumeAfterAuth(session);
       return;
     }
     session.authRecovering = true;
@@ -5325,7 +5378,12 @@
   // 浮层已关闭、但 115 又拦了一次时的后台重试：先只退避试探，不立刻甩一个新验证码给用户。
   function scheduleAuthRetry(session, attempt = 0) {
     if (!session || session.closed || !session.authBlocked) return;
-    if (session.officialLinkMode) { void resumeAfterAuth(session); return; }
+    if (session.officialLinkMode) {
+      void officialLinkAuthProbe(session).then(cleared => {
+        if (cleared && session.closed === false && session.authBlocked) void resumeAfterAuth(session);
+      });
+      return;
+    }
     clearTimeout(session.authTimer);
     const delay = CAPTCHA_RETRY_BACKOFF_MS[Math.min(attempt, CAPTCHA_RETRY_BACKOFF_MS.length - 1)];
     session.authRetries = attempt + 1;
@@ -5472,7 +5530,13 @@
     return '❌ HTTP ' + (row.status || '-');
   }
 
-  function streamConclusion(main, capture, pickcode, fallback) {
+  function streamConclusion(main, capture, pickcode, fallback, vodAuth) {
+    if (vodAuth) {
+      return '结论：账号级 911（' + vodAuth.error + '）—— 115 官方取流接口拒绝签发播放地址，'
+        + '需先在 115 官方播放页完成验证（必要时按提示在手机 115 App 激活），验证窗会自动弹出，'
+        + '完成后回来点「✅ 我已验证」再重试取流；不必反复换视频或清缓存。'
+        + (vodAuth.url ? '接口给出的验证入口：' + vodAuth.url : '');
+    }
     if (main && main.ok) return '结论：后台 GM 通道（播放优先）能取到 m3u8 —— 与原始版本取流方式一致，逐格恢复即可。';
     if (fallback && fallback.ok) return '结论：后台 GM 通道被拦，但本页通道（兜底）能取到 m3u8 —— 播放会自动回退页面通道；若仍频繁异常，可对比两条通道的状态码。';
     if (main && Number(main.status) === 403) {
@@ -5508,7 +5572,7 @@
   // 2.0.71 只读可行性探针：只诊断、不改播放。回答官方页换链的两个前提——
   // ① 115.com 页面能否用 GM 拿到 115vod.com 的取流信息；
   // ② 官方页实际用的 CDN .m3u8 能否在本页 fetch / GM 两种身份下加载。
-  async function vodLinkProbeLines(capture, pickcode) {
+  async function vodLinkProbeLines(capture, pickcode, out) {
     const lines = [];
     const code = String(pickcode || (capture && capture.pickcode) || '').trim();
     if (!code) return ['  无可用 pickcode，跳过官方页链路探针'];
@@ -5520,6 +5584,11 @@
       + '  [' + (api.status || '-') + ' · ' + api.ms + 'ms]');
     if (Number(api.status) === 200 && api.text) {
       lines.push(...summarizeVodApiResponse(apiUrl, api.text).map(s => '    ' + s));
+      const auth = parseVodAuthError(api.text);
+      if (out) out.vodAuth = auth;
+      if (auth) {
+        lines.push('    ⚠ 账号级 911：' + auth.error + (auth.url ? '｜验证入口: ' + sanitizeDiagUrl(auth.url) : ''));
+      }
     } else {
       lines.push('    ' + sanitizeDiagHead(api.head || api.error || '（响应体为空）'));
     }
@@ -5682,16 +5751,17 @@
     lines.push('    ' + sanitizeDiagHead(main.head || main.error || '（响应体为空）'));
     lines.push('② 本页通道 115.com（兜底）  ' + streamVerdict(pageProbe) + '  [' + (pageProbe.status || '-') + ' · ' + pageProbe.ms + 'ms]');
     lines.push('    ' + sanitizeDiagHead(pageProbe.head || pageProbe.error || '（响应体为空）'));
-    if (dialog && dialog.session === session) renderDiag(dialog, lines.join('\n'));
-    // ③ 结论：只讲能确定的事，不硬凑。
-    const verdict = streamConclusion(main, capture, pickcode, pageProbe);
-    lines.push('', '【4】结论', verdict, '');
     if (dialog && dialog.session === session) {
       renderDiag(dialog, lines.join('\n'));
       setCaptchaDialogStatus(dialog, '正在只读探测官方页链路可行性…');
     }
+    const linkState = {};
+    const linkLines = await vodLinkProbeLines(capture, pickcode, linkState);
+    // ③ 结论：账号级 911 优先于通道试取，只讲能确定的事，不硬凑。
+    const verdict = streamConclusion(main, capture, pickcode, pageProbe, linkState.vodAuth);
+    lines.push('', '【4】结论', verdict, '');
     lines.push('【5】官方页链路探针（只读；403 时播放已自动切到这条链路）');
-    lines.push(...await vodLinkProbeLines(capture, pickcode));
+    lines.push(...linkLines);
     lines.push('', '（报告已自动脱敏：签名/会话/账号参数只保留键名与长度）');
     const text = lines.join('\n');
     if (dialog && dialog.session === session) {
@@ -5731,9 +5801,18 @@
   // 没放行就把验证浮层重新拉出来，避免用户点了没反应。
   async function handleAuthResumeClick(session) {
     if (!session || session.closed || !session.authBlocked || session.resumeButton?.disabled) return;
-    // 405 或官方链路模式都不是验证问题：不去弹验证码，直接把恢复流程走一遍。
-    if (session.playlistRejected || session.officialLinkMode) { void resumeAfterAuth(session); return; }
+    // 405 不是验证问题：直接恢复。官方链路先单次探官方接口，未放行则拉起验证浮层。
+    if (session.playlistRejected) { void resumeAfterAuth(session); return; }
     session.resumeButton.disabled = true;
+    if (session.officialLinkMode) {
+      let cleared = false;
+      try { cleared = await officialLinkAuthProbe(session); }
+      finally { session.resumeButton.disabled = false; }
+      if (session.closed) return;
+      if (cleared) { session.authVerifiedAt = Date.now(); void resumeAfterAuth(session); }
+      else openCaptchaOverlay(session, session.captchaPickcode || '');
+      return;
+    }
     let probe = null;
     try { probe = await captchaProbeDetail(session.captchaPickcode); }
     finally { session.resumeButton.disabled = false; }
