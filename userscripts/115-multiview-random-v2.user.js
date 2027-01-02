@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         115多画面播放器
 // @namespace    local.115.multiview.random.v2
-// @version      2.0.74
+// @version      2.0.75
 // @match        https://115.com/*
 // @match        https://115vod.com/*
 // @connect      webapi.115.com
@@ -2429,6 +2429,21 @@
       };
     }
     const descriptors = folders.map(folder => makeDescriptor(folder, { keyword: searchTerm }));
+    // 自动续轮复用上一轮 115 返回的视频总数快照，不再重发 offset=0 的统计请求。
+    const countSnapshots = options.countSnapshots instanceof Map ? options.countSnapshots : null;
+    function descriptorKey(descriptor) {
+      return [descriptor.cid || '0', descriptor.recursive === false ? '0' : '1',
+        descriptor.searchTerm || descriptor.keyword || '', descriptor.priority ? 'p' : 'f'].join('|');
+    }
+    function getDescriptorCounts() {
+      const counts = {};
+      for (const descriptor of descriptors) {
+        if (descriptor.ready && Number.isFinite(descriptor.count)) {
+          counts[descriptorKey(descriptor)] = { count: descriptor.count, searchTerm: descriptor.searchTerm || '' };
+        }
+      }
+      return counts;
+    }
     let priorityPrepared = false;
     const state = {
       folders,
@@ -2509,6 +2524,20 @@
 
     async function initializeDescriptor(descriptor) {
       throwIfAborted();
+      // 关键词搜索只有在上一轮确认过可用 searchTerm 时才复用快照，否则抽样空间会从搜索变成目录。
+      const snapshot = countSnapshots && countSnapshots.get(descriptorKey(descriptor));
+      const snapshotCount = snapshot && typeof snapshot === 'object' ? snapshot.count : snapshot;
+      if (Number.isFinite(snapshotCount) && snapshotCount >= 0 &&
+          (!descriptor.keyword || descriptor.searchTerm || (snapshot && snapshot.searchTerm))) {
+        descriptor.count = snapshotCount;
+        if (snapshot && typeof snapshot === 'object' && snapshot.searchTerm) {
+          descriptor.searchTerm = snapshot.searchTerm;
+        }
+        descriptor.range = createSparseRange(snapshotCount);
+        descriptor.ready = true;
+        notify();
+        return;
+      }
       try {
         const requestOptions = {
           signal,
@@ -2739,6 +2768,7 @@
       markFailed,
       resetRound,
       getStats,
+      getDescriptorCounts,
       getFolders: () => folders.map(item => Object.assign({}, item)),
       hasMore: () => Boolean(state.pending) || descriptors.some(item => item.range && item.range.remaining > 0)
     });
@@ -2761,7 +2791,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.0.74';
+  const VERSION = '2.0.75';
 
   // 「全部换一批」自动标记模式：off=关闭（默认）/ pending=待定 / dislike=不喜欢。
   // 默认关闭以保持「全部换一批」原有语义：只换片、不动标记，未标记视频仍留在抽取池。
@@ -3493,7 +3523,12 @@
     return operation;
   }
 
+  // 全盘抽取每 12 个候选会校验一次账号，短时缓存避免重复打 /offine/downpath；
+  // 涉及删除的账号校验走 resolveAccountIdForDeletion，始终实时请求，不受此缓存影响。
+  const ACCOUNT_ID_CACHE_MS = 30000;
+  let accountIdCache = null;
   async function resolveAccountId(signal) {
+    if (accountIdCache && Date.now() - accountIdCache.at < ACCOUNT_ID_CACHE_MS) return accountIdCache.id;
     let payload;
     try { payload = JSON.parse(await requestIndexText(INDEX_API_ORIGIN + '/offine/downpath', signal)); }
     catch (error) {
@@ -3505,7 +3540,9 @@
     if (userId === null || userId === undefined || String(userId).trim() === '') {
       throw new Error('115未返回当前账号标识，已停止读取以避免账号索引混用');
     }
-    return String(userId);
+    const id = String(userId);
+    accountIdCache = { id, at: Date.now() };
+    return id;
   }
 
   const DEFAULT_FILTERS = Object.freeze({
@@ -11074,12 +11111,13 @@
     renderSelectedExploreFolders();
   }
 
-  function createFullDiskSource(accountId, filters, ready) {
+  function createFullDiskSource(accountId, filters, ready, options = {}) {
     const controller = new AbortController();
     const mode = filters.sourceMode === 'folders' ? 'folders' : 'full-disk';
     const randomEngine = N115RandomPlayback.createRandomPlaybackEngine({
       adapter: fullDiskAdapter,
       signal: controller.signal,
+      countSnapshots: options.countSnapshots,
       config: {
         mode,
         fullDisk: mode === 'full-disk',
@@ -11101,6 +11139,9 @@
       accountId, filters, ready, controller, randomEngine,
       items: [], pendingSwaps: new Map(), folderPaths: new Map(),
       count: null, accepted: 0, checked: 0,
+      countSnapshots: options.countSnapshots || null,
+      batchAttemptLimit: options.batchAttemptLimit || FULL_DISK_BATCH_ATTEMPTS,
+      emptyBatchRetriesLimit: options.emptyBatchRetriesLimit || FULL_DISK_EMPTY_BATCH_RETRIES,
       refilling: null, starting: false, exhausted: false, limited: false, error: '', accountChanged: false,
       retryTimer: null, emptyBatchRetries: 0,
       firstItemPromise, resolveFirstItem
@@ -11303,7 +11344,8 @@
   }
 
   function scheduleFullDiskEmptyBatchRetry(source) {
-    if (!source.limited || source.error || source.emptyBatchRetries >= FULL_DISK_EMPTY_BATCH_RETRIES ||
+    if (!source.limited || source.error ||
+        source.emptyBatchRetries >= (source.emptyBatchRetriesLimit || FULL_DISK_EMPTY_BATCH_RETRIES) ||
         !fullDiskSession(source) || !fullDiskNeedsItems(source, 0, 0)) return;
     const delay = FULL_DISK_EMPTY_BATCH_DELAY_MS * ++source.emptyBatchRetries;
     source.retryTimer = setTimeout(() => {
@@ -11375,6 +11417,10 @@
     const initialStats = source.randomEngine.getStats();
     source.count = initialStats.totalVideos;
     source.checked = initialStats.candidatesRead;
+    // 把 115 本轮实际返回的总数存成快照，供后续自动续轮复用，免去再跑一遍统计。
+    if (typeof source.randomEngine.getDescriptorCounts === 'function') {
+      source.countSnapshots = new Map(Object.entries(source.randomEngine.getDescriptorCounts()));
+    }
     refreshFullDiskView(source);
 
     let attempts = 0;
@@ -11396,7 +11442,8 @@
 
     async function drawFromEngine() {
       while (!signal.aborted && !source.error &&
-          attempts < FULL_DISK_BATCH_ATTEMPTS && fullDiskNeedsItems(source, inFlight)) {
+          attempts < (source.batchAttemptLimit || FULL_DISK_BATCH_ATTEMPTS) &&
+          fullDiskNeedsItems(source, inFlight)) {
         attempts++;
         inFlight++;
         try {
@@ -11429,7 +11476,8 @@
     );
     await Promise.all(workers);
     source.exhausted = !source.randomEngine.hasMore();
-    source.limited = !source.error && attempts >= FULL_DISK_BATCH_ATTEMPTS &&
+    source.limited = !source.error &&
+      attempts >= (source.batchAttemptLimit || FULL_DISK_BATCH_ATTEMPTS) &&
       source.accepted === acceptedBefore && fullDiskNeedsItems(source);
   }
   function refillSessionFullDisk(session, resume = false) {
@@ -11569,7 +11617,16 @@
     const previous = session.fullDiskSource;
     previous.controller.abort();
     const filters = session.filters;
-    session.fullDiskSource = createFullDiskSource(session.accountId, filters, Promise.resolve(session));
+    // 自动续轮复用上一轮总数快照并缩小探测批量，避免收尾时为找漏网之鱼重跑一遍统计；
+    // 手动「新一轮」仍全量重建并重新读取 115 当前总数。
+    const snapshots = previous.countSnapshots instanceof Map ? previous.countSnapshots
+      : (typeof previous.randomEngine?.getDescriptorCounts === 'function'
+        ? new Map(Object.entries(previous.randomEngine.getDescriptorCounts())) : null);
+    session.fullDiskSource = createFullDiskSource(session.accountId, filters, Promise.resolve(session), auto ? {
+      countSnapshots: snapshots,
+      batchAttemptLimit: Math.max(8, Math.round(FULL_DISK_BATCH_ATTEMPTS / 2)),
+      emptyBatchRetriesLimit: 1
+    } : {});
     session.scan.scanId = session.fullDiskSource.taskId;    session.roundNumber++;
     session.failedCount = 0;
     session.failedPickcodes.clear();
